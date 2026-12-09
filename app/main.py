@@ -4,6 +4,7 @@ from app.api.auth import router as auth_router
 from app.api.kyc import router as kyc_router
 from app.api.bytid_webhook import router as bytid_webhook_router
 from app.api.wallets import router as wallets_router
+from app.api.beneficiaries import router as beneficiaries_router
 
 
 app = FastAPI(
@@ -17,6 +18,7 @@ app.include_router(auth_router)
 app.include_router(kyc_router)
 app.include_router(bytid_webhook_router)
 app.include_router(wallets_router)
+app.include_router(beneficiaries_router)
 
 
 @app.get("/")
