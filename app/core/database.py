@@ -50,3 +50,4 @@ from app.models.kyc import KYC
 from app.models.webhook_event import WebhookEvent
 from app.models.wallet import Wallet
 from app.models.beneficiary import Beneficiary
+from app.models.split_rule import SplitRule
