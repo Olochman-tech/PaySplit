@@ -1,5 +1,4 @@
-
-import os
+﻿import os
 
 from dotenv import load_dotenv
 from sqlalchemy import create_engine, text
@@ -45,6 +44,8 @@ def test_connection():
         result = connection.execute(text("SELECT 1"))
         return result.scalar_one()
 
+
 from app.models.user import User
 from app.models.kyc import KYC
 from app.models.webhook_event import WebhookEvent
+from app.models.wallet import Wallet

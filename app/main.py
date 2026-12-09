@@ -1,9 +1,9 @@
-
-from fastapi import FastAPI
+﻿from fastapi import FastAPI
 
 from app.api.auth import router as auth_router
 from app.api.kyc import router as kyc_router
 from app.api.bytid_webhook import router as bytid_webhook_router
+from app.api.wallets import router as wallets_router
 
 
 app = FastAPI(
@@ -16,6 +16,7 @@ app = FastAPI(
 app.include_router(auth_router)
 app.include_router(kyc_router)
 app.include_router(bytid_webhook_router)
+app.include_router(wallets_router)
 
 
 @app.get("/")
@@ -32,4 +33,3 @@ def health_check():
         "status": "healthy",
         "service": "PaySplit"
     }
-
