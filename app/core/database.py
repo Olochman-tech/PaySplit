@@ -47,3 +47,4 @@ def test_connection():
 
 from app.models.user import User
 from app.models.kyc import KYC
+from app.models.webhook_event import WebhookEvent
