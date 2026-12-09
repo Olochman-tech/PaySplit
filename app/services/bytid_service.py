@@ -89,7 +89,7 @@ def get_kyc_request(
         response = httpx.get(
             f"{BYTID_BASE_URL}/kyc/requests/{request_id}",
             headers=headers,
-            timeout=30
+            timeout=7
         )
 
         response.raise_for_status()
