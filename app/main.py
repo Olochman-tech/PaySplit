@@ -6,6 +6,8 @@ from app.api.bytid_webhook import router as bytid_webhook_router
 from app.api.wallets import router as wallets_router
 from app.api.beneficiaries import router as beneficiaries_router
 from app.api.split_rules import router as split_rules_router
+from app.api.salary import router as salary_router
+from app.api.paystack_webhook import router as paystack_webhook_router
 
 
 app = FastAPI(
@@ -21,6 +23,8 @@ app.include_router(bytid_webhook_router)
 app.include_router(wallets_router)
 app.include_router(beneficiaries_router)
 app.include_router(split_rules_router)
+app.include_router(salary_router)
+app.include_router(paystack_webhook_router)
 
 
 @app.get("/")

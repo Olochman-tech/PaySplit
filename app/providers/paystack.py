@@ -135,3 +135,84 @@ def create_transfer_recipient(
         "account_name": account_name,
         "account_number_last4": account_number[-4:]
     }
+
+
+def initialize_transaction(
+    email: str,
+    amount_kobo: int,
+    reference: str,
+    metadata: dict
+) -> dict:
+    if amount_kobo <= 0:
+        raise PaystackAPIError("Payment amount must be greater than zero.")
+
+    try:
+        response = httpx.post(
+            f"{PAYSTACK_BASE_URL}/transaction/initialize",
+            headers=get_paystack_headers(),
+            json={
+                "email": email,
+                "amount": amount_kobo,
+                "currency": "NGN",
+                "reference": reference,
+                "metadata": metadata
+            },
+            timeout=15
+        )
+        response.raise_for_status()
+        result = response.json()
+
+    except httpx.HTTPError as error:
+        raise PaystackAPIError(
+            "Could not initialize the salary payment."
+        ) from error
+    except ValueError as error:
+        raise PaystackAPIError(
+            "Paystack returned an invalid response."
+        ) from error
+
+    data = result.get("data")
+
+    if not result.get("status") or not isinstance(data, dict):
+        raise PaystackAPIError(
+            "Paystack could not initialize the payment."
+        )
+
+    if not data.get("authorization_url") or data.get("reference") != reference:
+        raise PaystackAPIError(
+            "Paystack returned incomplete payment details."
+        )
+
+    return {
+        "authorization_url": data["authorization_url"],
+        "reference": data["reference"]
+    }
+
+
+def verify_transaction(reference: str) -> dict:
+    try:
+        response = httpx.get(
+            f"{PAYSTACK_BASE_URL}/transaction/verify/{reference}",
+            headers=get_paystack_headers(),
+            timeout=15
+        )
+        response.raise_for_status()
+        result = response.json()
+
+    except httpx.HTTPError as error:
+        raise PaystackAPIError(
+            "Could not verify the Paystack transaction."
+        ) from error
+    except ValueError as error:
+        raise PaystackAPIError(
+            "Paystack returned an invalid verification response."
+        ) from error
+
+    data = result.get("data")
+
+    if not result.get("status") or not isinstance(data, dict):
+        raise PaystackAPIError(
+            "Paystack could not verify the transaction."
+        )
+
+    return data
