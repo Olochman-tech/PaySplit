@@ -30,6 +30,7 @@ class SalaryReceipt(Base):
             "provider_transaction_id",
             name="uq_salary_provider_transaction"
         ),
+        UniqueConstraint("id", "user_id", name="uq_salary_receipt_id_user"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -58,6 +59,11 @@ class SalaryReceipt(Base):
     provider_transaction_id: Mapped[str | None] = mapped_column(
         String(255),
         nullable=True
+    )
+
+    provider_verified_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
     )
 
     amount_kobo: Mapped[int] = mapped_column(

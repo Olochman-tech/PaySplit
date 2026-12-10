@@ -1,53 +1,125 @@
-﻿# PaySplit
+# PaySplit API
 
-PaySplit is a salary allocation backend API built with Python, FastAPI, PostgreSQL, and SQLAlchemy.
+PaySplit is a FastAPI backend for receiving salary pay-ins, applying user-defined allocation rules, crediting internal wallets through a double-entry ledger, and initiating verified Paystack beneficiary transfers.
 
-## Features
-- User registration and authentication
-- KYC integration with Bytid
-- Wallet management
-- Bank beneficiary management through Paystack
-- Configurable salary split rules
-- Salary payment initialization and webhook verification
-- Allocation engine with priority-based rules
-- Automated API documentation through Swagger
+## Requirements
 
-## Technology
-- Python
-- FastAPI
-- PostgreSQL
-- SQLAlchemy
-- Alembic
-- Pytest
-- Paystack
-- Bytid
+- Python 3.11 or newer
+- PostgreSQL for deployments (SQLite is used by the automated test suite)
+- A Paystack **test-mode** account for sandbox integration
+- A Bytid KYC account for KYC integration
+- An SMTP relay for email verification and password recovery
 
-## Local Setup
-1. Clone this repository.
-2. Create and activate a Python virtual environment.
-3. Install dependencies with `pip install -r requirements.txt`.
-4. Configure the required environment variables in a `.env` file.
-5. Apply database migrations with `alembic upgrade head`.
-6. Start the server with `uvicorn app.main:app --reload`.
+## Local setup
 
-## Environment Variables
-Configure these locally or in your deployment environment:
-- DATABASE_URL
-- SECRET_KEY
-- PAYSTACK_SECRET_KEY
-- BYTID_API_KEY
-- BYTID_WEBHOOK_SECRET
+```powershell
+py -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+```
 
-Never commit secret credentials.
+Configure the environment variable names below in your local environment. The repository does not provide a template file; do not commit `.env` or credentials. Apply migrations only to the intended local/development database, then run `uvicorn app.main:app --reload`.
 
-## API Documentation
-When the server is running, visit `/docs` for interactive Swagger documentation.
+The project currently has no committed `.env.example`, Docker image, or deployment manifest. Use your deployment platform's secret manager and build process rather than committing local configuration.
 
-## Testing
-Run the test suite with `pytest`.
+## Configuration
 
-## Project Status
-Core authentication, KYC foundations, wallets, beneficiaries, split rules, allocation calculations, and salary payment webhook verification are implemented. Ledger accounting and end-to-end automatic split execution remain future work.
+Required application variables:
 
-## Author
-Abu Oloche Samuel
+- `DATABASE_URL` — PostgreSQL connection URL in deployment; tests override it with SQLite.
+- `SECRET_KEY` — long random signing key for JWTs.
+- `PAYSTACK_SECRET_KEY` — Paystack test-mode secret key for sandbox use.
+- `BYTID_API_KEY` — Bytid API credential.
+- `BYTID_WEBHOOK_SECRET` — Bytid webhook signature secret.
+- `SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM_EMAIL` — SMTP relay settings.
+
+Optional email variables:
+
+- `SMTP_USERNAME`, `SMTP_PASSWORD` — SMTP authentication when required.
+- `SMTP_USE_SSL` — optional; defaults to `false` (STARTTLS is used). Enable only when the SMTP relay expects implicit TLS.
+
+Do not use live Paystack credentials during assessment or sandbox validation. Provider API calls were not made as part of local implementation or test runs.
+
+## API overview
+
+Interactive OpenAPI documentation is served at `/docs`; the schema is at `/openapi.json`. All application routes are under `/api/v1`.
+
+| Area | Endpoints |
+| --- | --- |
+| Authentication | `POST /auth/register`, `POST /auth/login`, `GET/PATCH /auth/me`, `POST /auth/password/change` |
+| Email verification | `POST /auth/email-verification/request`, `POST /auth/email-verification/confirm` |
+| Password reset | `POST /auth/password-reset/request`, `POST /auth/password-reset/confirm` |
+| KYC | `GET /kyc/me`, `POST /kyc/submit`; Bytid callbacks at `/webhooks/bytid` |
+| Wallets | `POST/GET /wallets`, `GET /wallets/{wallet_id}/balance`, `GET /wallets/{wallet_id}/transactions`, `GET /wallets/{wallet_id}/statement.csv` |
+| Beneficiaries | `POST/GET /beneficiaries`, `GET /beneficiaries/{beneficiary_id}/transfers` |
+| Split rules | `POST/GET /split-rules`, `PATCH /split-rules/{rule_id}`, `PATCH /split-rules/{rule_id}/status`, `POST /split-rules/preview` |
+| Salary | `POST /salary/payments`, `GET /salary/receipts`, `GET /salary/receipts/{receipt_id}` |
+| Paystack callbacks | `/webhooks/paystack` |
+| Administration | `GET /admin/summary`, `GET /admin/users`, `GET /admin/salary-receipts`, `GET /admin/transfers`; verified receipt recovery at `POST /salary/admin/receipts/{receipt_id}/reprocess` |
+
+History endpoints accept bounded `limit` and `offset` pagination. Supported history endpoints also accept status/type or time filters where applicable. Customer history is scoped to the authenticated user; administrative endpoints require the `admin` role. Account numbers are returned masked; transfer history omits provider recipient credentials. CSV wallet statements contain posted/reversed ledger lines only, are owner-scoped, omit account/provider secrets, and are capped at 10,000 rows per request. Use date filters for a smaller export.
+
+Example allocation preview (amounts are integer kobo):
+
+```json
+{
+  "salary_kobo": 25000000
+}
+```
+
+Preview applies active rules in priority order and does not create ledger entries, allocations, or transfers.
+
+## Financial status meanings
+
+- **Allocated** means a split rule assigned an amount; it does not itself mean funds were paid.
+- **Wallet success** means a balanced ledger journal credited the owned wallet.
+- **Beneficiary pending/processing** means salary is reserved while Paystack transfer status is unresolved.
+- **Beneficiary success** is recorded only after provider verification confirms the reference, amount, currency, status, and recipient identity.
+- **Uncertain** means Paystack acceptance cannot be ruled out. The application verifies the same deterministic reference and does not blindly initiate a second transfer.
+- Paystack transfers requiring OTP remain uncertain and reserved. This version does not accept, store, or finalize OTPs; resolve those through Paystack operations and a subsequently verified status.
+
+Paystack transfer functionality requires Transfers to be enabled and webhook events for `transfer.success`, `transfer.failed`, and `transfer.reversed`. Use only test-mode credentials for sandbox validation.
+
+## Database migrations
+
+Migrations are PostgreSQL-targeted. Review the revision history before deployment and apply migrations through the deployment's controlled migration step, never at application startup. Back up the database and rehearse migrations on a disposable PostgreSQL instance before promotion. SQLite metadata tests do not prove PostgreSQL migration behavior.
+
+Useful local commands:
+
+```text
+alembic heads
+alembic history
+alembic upgrade head
+```
+
+## Tests
+
+Run the suite with dotenv disabled and a local SQLite URL:
+
+```powershell
+$env:PYTHON_DOTENV_DISABLED = '1'
+$env:DATABASE_URL = 'sqlite://'
+$env:SECRET_KEY = 'test-only-key-long-enough-for-tests'
+python -m pytest -q
+```
+
+Tests use isolated SQLite schemas and mocked email/provider calls. They do not validate PostgreSQL locking, Alembic DDL execution, or real provider configuration.
+
+## Deployment checklist
+
+1. Configure PostgreSQL, strong JWT signing key, SMTP, Bytid, and Paystack test-mode secrets in the deployment secret manager.
+2. Validate the complete Alembic chain and rehearse it against disposable PostgreSQL with representative data.
+3. Configure Bytid and Paystack webhook URLs and verify signatures using provider test events.
+4. Start the service with `uvicorn app.main:app --host 0.0.0.0 --port <platform-port>` behind HTTPS and a managed process supervisor.
+5. Confirm `/health`, email delivery, database connectivity, and sandbox-only provider behavior before assessment demonstration.
+
+There is no built-in notification center, email queue/worker, or general API rate limiter. Email verification and reset messages are sent synchronously through SMTP; production deployments should account for SMTP latency and availability. PostgreSQL-specific locking and Alembic DDL remain unverified until rehearsed on disposable PostgreSQL.
+
+## Assessment deliverables
+
+- [3–5 minute demonstration script](docs/DEMO.md)
+- [cURL endpoint examples](docs/CURL_EXAMPLES.md)
+- [Technology choices and limitations](docs/TECH_CHOICES.md)
+- [Postman sandbox workflow collection](postman/PaySplit.postman_collection.json)
+
+The Postman collection contains empty local variables for secrets. Populate only a private Postman environment with sandbox credentials; never export or share those values. Its salary and webhook requests must be used only with a real Paystack sandbox checkout and matching sandbox webhook, never to fabricate a successful payment.

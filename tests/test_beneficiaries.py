@@ -11,6 +11,7 @@ from app.main import app
 from app.core.database import get_db
 from app.models.base import Base
 from app.services import beneficiary_service
+from tests.helpers import verify_latest_registered_email
 
 
 @pytest.fixture
@@ -92,6 +93,7 @@ def create_authenticated_user(client):
     )
 
     assert registration.status_code == 201
+    verify_latest_registered_email(client)
 
     login = client.post(
         "/api/v1/auth/login",

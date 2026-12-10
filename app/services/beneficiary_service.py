@@ -1,7 +1,9 @@
 ﻿from sqlalchemy import select
 from sqlalchemy.orm import Session
+from sqlalchemy import func
 
 from app.models.beneficiary import Beneficiary
+from app.models.beneficiary_transfer import BeneficiaryTransfer
 from app.schemas.beneficiary import BeneficiaryCreate
 from app.providers.paystack import (
     resolve_bank_account,
@@ -55,3 +57,26 @@ def get_user_beneficiaries(
             .order_by(Beneficiary.created_at.desc())
         ).all()
     )
+
+
+def get_user_beneficiary_transfers(
+    db: Session, user_id, beneficiary_id, *, status=None, limit=50, offset=0,
+):
+    beneficiary = db.scalar(select(Beneficiary).where(
+        Beneficiary.id == beneficiary_id,
+        Beneficiary.user_id == user_id,
+    ))
+    if beneficiary is None:
+        return None
+    statement = select(BeneficiaryTransfer).where(
+        BeneficiaryTransfer.beneficiary_id == beneficiary.id,
+        BeneficiaryTransfer.user_id == user_id,
+    )
+    if status:
+        statement = statement.where(BeneficiaryTransfer.status == status)
+    total = int(db.scalar(select(func.count()).select_from(statement.subquery())) or 0)
+    items = db.scalars(
+        statement.order_by(BeneficiaryTransfer.created_at.desc(), BeneficiaryTransfer.id.desc())
+        .limit(limit).offset(offset)
+    ).all()
+    return items, total

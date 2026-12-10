@@ -14,6 +14,7 @@ from app.models.base import Base
 from app.models.user import User
 from app.models.kyc import KYC
 from app.models.webhook_event import WebhookEvent
+from tests.helpers import latest_email_token, verify_latest_registered_email
 
 
 @pytest.fixture
@@ -86,6 +87,12 @@ def test_user_registration_and_login(
         }
     )
 
+    assert login_response.status_code == 403
+    verify_latest_registered_email(client)
+    login_response = client.post(
+        "/api/v1/auth/login",
+        json={"email": email, "password": password},
+    )
     assert login_response.status_code == 200
 
     token = login_response.json()["access_token"]
@@ -128,6 +135,11 @@ def test_user_registration_and_login(
     assert updated_profile["country_code"] == "NG"
     assert updated_profile["last_name"] == "Customer"
 
+    forbidden_email_change = client.patch(
+        "/api/v1/auth/me", headers=headers, json={"email": "new@example.com"}
+    )
+    assert forbidden_email_change.status_code == 422
+
     unauthenticated_response = client.get(
         "/api/v1/auth/me"
     )
@@ -158,3 +170,40 @@ def test_user_registration_and_login(
 
         assert user is not None
         assert user.first_name == "Samuel"
+
+
+def test_password_reset_is_generic_and_one_time(auth_test_environment):
+    client, _ = auth_test_environment
+    email = f"reset-{uuid.uuid4().hex}@example.com"
+    password = "SecurePass123"
+    registration = client.post("/api/v1/auth/register", json={
+        "first_name": "Reset", "last_name": "Tester", "email": email,
+        "password": password, "confirm_password": password,
+    })
+    assert registration.status_code == 201
+    verify_latest_registered_email(client)
+
+    known = client.post("/api/v1/auth/password-reset/request", json={"email": email})
+    unknown = client.post(
+        "/api/v1/auth/password-reset/request",
+        json={"email": f"missing-{uuid.uuid4().hex}@example.com"},
+    )
+    assert known.status_code == unknown.status_code == 202
+    assert known.json() == unknown.json()
+    token = latest_email_token(client)
+    reset = client.post("/api/v1/auth/password-reset/confirm", json={
+        "token": token, "new_password": "ChangedPass456",
+        "confirm_password": "ChangedPass456",
+    })
+    assert reset.status_code == 200
+    repeated = client.post("/api/v1/auth/password-reset/confirm", json={
+        "token": token, "new_password": "ChangedPass456",
+        "confirm_password": "ChangedPass456",
+    })
+    assert repeated.status_code == 400
+    assert client.post("/api/v1/auth/login", json={
+        "email": email, "password": password,
+    }).status_code == 401
+    assert client.post("/api/v1/auth/login", json={
+        "email": email, "password": "ChangedPass456",
+    }).status_code == 200

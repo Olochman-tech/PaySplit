@@ -65,3 +65,25 @@ class SplitRuleResponse(BaseModel):
     updated_at: datetime
 
     model_config = {"from_attributes": True}
+
+
+class AllocationPreviewRequest(BaseModel):
+    salary_kobo: int = Field(gt=0, le=1_000_000_000)
+
+
+class AllocationPreviewItem(BaseModel):
+    rule_id: UUID
+    destination_type: DestinationType
+    destination_id: UUID
+    allocation_type: AllocationType
+    requested_kobo: int = Field(ge=0)
+    available_kobo: int = Field(ge=0)
+    allocated_kobo: int = Field(ge=0)
+    status: str
+
+
+class AllocationPreviewResponse(BaseModel):
+    salary_kobo: int
+    total_allocated_kobo: int
+    remaining_kobo: int
+    allocations: list[AllocationPreviewItem]

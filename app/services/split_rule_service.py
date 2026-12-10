@@ -5,6 +5,7 @@ from app.models.beneficiary import Beneficiary
 from app.models.kyc import KYC
 from app.models.split_rule import SplitRule
 from app.models.wallet import Wallet
+from app.services.allocation_engine import evaluate_allocations
 
 
 def create_split_rule(db: Session, user_id, rule_data):
@@ -126,3 +127,22 @@ def update_split_rule_status(db: Session, user_id, rule_id, new_status):
     db.refresh(rule)
 
     return rule
+
+
+def preview_user_allocations(db: Session, user_id, salary_kobo: int):
+    rules = db.scalars(
+        select(SplitRule)
+        .where(SplitRule.user_id == user_id, SplitRule.status == "active")
+        .order_by(SplitRule.priority, SplitRule.created_at, SplitRule.id)
+    ).all()
+    for rule in rules:
+        model = {"wallet": Wallet, "beneficiary": Beneficiary}.get(rule.destination_type)
+        if model is None:
+            raise ValueError("An active split rule has an unsupported destination type.")
+        destination = db.scalar(select(model).where(
+            model.id == rule.destination_id,
+            model.user_id == user_id,
+        ))
+        if destination is None:
+            raise ValueError("An active split rule has a missing or foreign destination.")
+    return evaluate_allocations(salary_kobo, rules)

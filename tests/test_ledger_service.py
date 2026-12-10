@@ -7,6 +7,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.models.base import Base
+from app.models.ledger import LedgerTransaction
 from app.models.user import User
 from app.models.wallet import Wallet
 from app.services.ledger_service import (
@@ -206,5 +207,8 @@ def test_reversal_creates_new_entries_and_restores_balances(db):
     assert get_account_balance(db, collection.id) == 0
     assert get_account_balance(db, unallocated.id) == 0
 
-    with pytest.raises(ValueError, match="already been reversed"):
-        reverse_ledger_transaction(db, transaction.id)
+    repeated_reversal = reverse_ledger_transaction(db, transaction.id)
+    assert repeated_reversal.id == reversal.id
+    assert db.query(LedgerTransaction).filter(
+        LedgerTransaction.reversal_of_id == transaction.id
+    ).count() == 1

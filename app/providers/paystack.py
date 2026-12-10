@@ -1,5 +1,9 @@
 ﻿import os
 
+from urllib.parse import quote
+
+import re
+
 import httpx
 from dotenv import load_dotenv
 
@@ -11,6 +15,14 @@ PAYSTACK_BASE_URL = "https://api.paystack.co"
 
 class PaystackAPIError(Exception):
     pass
+
+
+class PaystackTransferRejected(PaystackAPIError):
+    """Paystack definitively rejected a transfer initiation request."""
+
+
+class PaystackTransferUncertain(PaystackAPIError):
+    """The transfer request may have reached Paystack; do not resubmit it."""
 
 
 def get_paystack_headers() -> dict:
@@ -215,4 +227,73 @@ def verify_transaction(reference: str) -> dict:
             "Paystack could not verify the transaction."
         )
 
+    return data
+
+
+def initiate_transfer(
+    amount_kobo: int,
+    recipient_code: str,
+    reference: str,
+    reason: str | None = None,
+) -> dict:
+    """Queue a Paystack transfer. A queued response is not payout confirmation."""
+    if not isinstance(amount_kobo, int) or isinstance(amount_kobo, bool) or amount_kobo <= 0:
+        raise PaystackTransferRejected("Transfer amount must be positive integer kobo.")
+    if not recipient_code or not isinstance(reference, str) or not re.fullmatch(r"[a-z0-9_-]{16,50}", reference):
+        raise PaystackTransferRejected("A recipient and deterministic reference are required.")
+
+    payload = {
+        "source": "balance",
+        "amount": amount_kobo,
+        "recipient": recipient_code,
+        "reference": reference,
+        "currency": "NGN",
+    }
+    if reason:
+        payload["reason"] = reason[:100]
+
+    try:
+        response = httpx.post(
+            f"{PAYSTACK_BASE_URL}/transfer",
+            headers=get_paystack_headers(),
+            json=payload,
+            timeout=20,
+        )
+        response.raise_for_status()
+        result = response.json()
+    except httpx.HTTPStatusError as error:
+        if error.response.status_code in {400, 401, 403, 404, 422}:
+            raise PaystackTransferRejected("Paystack rejected the transfer request.") from error
+        raise PaystackTransferUncertain("Paystack transfer outcome is uncertain.") from error
+    except httpx.RequestError as error:
+        raise PaystackTransferUncertain("Paystack transfer outcome is uncertain.") from error
+    except ValueError as error:
+        raise PaystackTransferUncertain("Paystack returned an unreadable transfer response.") from error
+
+    if not isinstance(result, dict) or not result.get("status"):
+        raise PaystackTransferRejected("Paystack did not accept the transfer request.")
+    data = result.get("data")
+    if not isinstance(data, dict) or data.get("reference") != reference:
+        raise PaystackTransferUncertain("Paystack returned incomplete transfer details.")
+    return data
+
+
+def verify_transfer(reference: str) -> dict:
+    """Fetch Paystack's current transfer status by our stable reference."""
+    try:
+        response = httpx.get(
+            f"{PAYSTACK_BASE_URL}/transfer/verify/{quote(reference, safe='')}",
+            headers=get_paystack_headers(),
+            timeout=15,
+        )
+        response.raise_for_status()
+        result = response.json()
+    except (httpx.HTTPError, ValueError) as error:
+        raise PaystackAPIError("Could not verify the Paystack transfer.") from error
+
+    if not isinstance(result, dict):
+        raise PaystackAPIError("Paystack returned an invalid transfer response.")
+    data = result.get("data")
+    if not result.get("status") or not isinstance(data, dict):
+        raise PaystackAPIError("Paystack could not verify the transfer.")
     return data

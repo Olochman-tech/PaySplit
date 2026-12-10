@@ -1,0 +1,541 @@
+{
+  "info": {
+    "_postman_id": "0f72d9d8-6b79-4f38-9aa2-6c238e4ac90a",
+    "name": "PaySplit API - Sandbox Assessment",
+    "description": "Main PaySplit assessment workflows. Configure localhost and sandbox services only. Registration requires a test inbox; KYC/pay-in requests call configured provider sandbox services. Never use production credentials or real financial instruments. The webhook request signs its exact body using the local paystackTestSecret variable; the API still verifies the transaction with Paystack.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {
+    "type": "bearer",
+    "bearer": [
+      {
+        "key": "token",
+        "value": "{{accessToken}}",
+        "type": "string"
+      }
+    ]
+  },
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "http://127.0.0.1:8000"
+    },
+    {
+      "key": "accessToken",
+      "value": ""
+    },
+    {
+      "key": "adminToken",
+      "value": ""
+    },
+    {
+      "key": "email",
+      "value": "user@example.test"
+    },
+    {
+      "key": "password",
+      "value": ""
+    },
+    {
+      "key": "verificationToken",
+      "value": ""
+    },
+    {
+      "key": "walletId",
+      "value": ""
+    },
+    {
+      "key": "beneficiaryId",
+      "value": ""
+    },
+    {
+      "key": "ruleId",
+      "value": ""
+    },
+    {
+      "key": "receiptId",
+      "value": ""
+    },
+    {
+      "key": "paystackReference",
+      "value": ""
+    },
+    {
+      "key": "paystackTransactionId",
+      "value": ""
+    },
+    {
+      "key": "paystackTestSecret",
+      "value": ""
+    },
+    {
+      "key": "adminEmail",
+      "value": ""
+    },
+    {
+      "key": "adminPassword",
+      "value": ""
+    },
+    {
+      "key": "sandboxAccountNumber",
+      "value": ""
+    },
+    {
+      "key": "salaryCheckoutUrl",
+      "value": ""
+    }
+  ],
+  "item": [
+    {
+      "name": "1 - Registration and authentication",
+      "item": [
+        {
+          "name": "Register test user",
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"first_name\": \"Demo\",\n  \"last_name\": \"User\",\n  \"email\": \"{{email}}\",\n  \"password\": \"{{password}}\",\n  \"confirm_password\": \"{{password}}\"\n}"
+            },
+            "url": "{{baseUrl}}/api/v1/auth/register"
+          }
+        },
+        {
+          "name": "Confirm email (paste token from test inbox)",
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"token\":\"{{verificationToken}}\"}"
+            },
+            "url": "{{baseUrl}}/api/v1/auth/email-verification/confirm"
+          }
+        },
+        {
+          "name": "Login",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "if (pm.response.code === 200) { pm.collectionVariables.set('accessToken', pm.response.json().access_token); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"email\":\"{{email}}\",\"password\":\"{{password}}\"}"
+            },
+            "url": "{{baseUrl}}/api/v1/auth/login"
+          }
+        },
+        {
+          "name": "Current profile",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/auth/me"
+          }
+        },
+        {
+          "name": "Admin login (set local admin test account)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "if (pm.response.code === 200) { pm.collectionVariables.set('adminToken', pm.response.json().access_token); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "auth": {
+              "type": "noauth"
+            },
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"email\":\"{{adminEmail}}\",\"password\":\"{{adminPassword}}\"}"
+            },
+            "url": "{{baseUrl}}/api/v1/auth/login"
+          }
+        }
+      ]
+    },
+    {
+      "name": "2 - KYC, wallet, beneficiary",
+      "item": [
+        {
+          "name": "Start BVN KYC (Bytid sandbox)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"document_type\":\"BVN\"}"
+            },
+            "url": "{{baseUrl}}/api/v1/kyc/submit"
+          }
+        },
+        {
+          "name": "Get current KYC status",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/kyc/me"
+          }
+        },
+        {
+          "name": "Create wallet",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "if (pm.response.code === 201) { pm.collectionVariables.set('walletId', pm.response.json().id); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"Emergency Fund\",\"category\":\"Emergency\",\"target_kobo\":5000000}"
+            },
+            "url": "{{baseUrl}}/api/v1/wallets"
+          }
+        },
+        {
+          "name": "Wallet balance",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/wallets/{{walletId}}/balance"
+          }
+        },
+        {
+          "name": "Wallet transaction history",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/wallets/{{walletId}}/transactions?limit=50&offset=0"
+          }
+        },
+        {
+          "name": "Create sandbox beneficiary",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "if (pm.response.code === 201) { pm.collectionVariables.set('beneficiaryId', pm.response.json().id); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"name\":\"Demo Landlord\",\"category\":\"Rent\",\"bank_name\":\"Sandbox Bank\",\"bank_code\":\"001\",\"account_number\":\"{{sandboxAccountNumber}}\"}"
+            },
+            "url": "{{baseUrl}}/api/v1/beneficiaries"
+          }
+        }
+      ]
+    },
+    {
+      "name": "3 - Split rules and preview",
+      "item": [
+        {
+          "name": "Create wallet percentage rule",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "if (pm.response.code === 201) { pm.collectionVariables.set('ruleId', pm.response.json().id); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"destination_type\":\"wallet\",\"destination_id\":\"{{walletId}}\",\"allocation_type\":\"percentage\",\"value\":20,\"priority\":1}"
+            },
+            "url": "{{baseUrl}}/api/v1/split-rules"
+          }
+        },
+        {
+          "name": "Activate rule",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"status\":\"active\"}"
+            },
+            "url": "{{baseUrl}}/api/v1/split-rules/{{ruleId}}/status"
+          }
+        },
+        {
+          "name": "Preview 250,000 NGN salary (kobo)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"salary_kobo\":25000000}"
+            },
+            "url": "{{baseUrl}}/api/v1/split-rules/preview"
+          }
+        }
+      ]
+    },
+    {
+      "name": "4 - Sandbox salary, webhook, history",
+      "description": "Only use an isolated sandbox. Salary checkout initialization calls Paystack sandbox. Complete checkout with sandbox instruments and rely on Paystack's real sandbox webhook delivery for end-to-end processing.",
+      "item": [
+        {
+          "name": "Initialize sandbox salary pay-in",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "if (pm.response.code === 201) { pm.collectionVariables.set('paystackReference', pm.response.json().reference); pm.collectionVariables.set('salaryCheckoutUrl', pm.response.json().authorization_url); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"amount_naira\":250000}"
+            },
+            "url": "{{baseUrl}}/api/v1/salary/payments"
+          }
+        },
+        {
+          "name": "Paystack charge.success webhook (only after sandbox payment)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "exec": [
+                  "const secret = pm.collectionVariables.get('paystackTestSecret');",
+                  "if (!secret) { throw new Error('Set paystackTestSecret locally to your Paystack TEST secret; do not export or share it.'); }",
+                  "const body = pm.variables.replaceIn(pm.request.body.raw);",
+                  "const signature = CryptoJS.HmacSHA512(body, secret).toString(CryptoJS.enc.Hex);",
+                  "pm.request.headers.upsert({ key: 'x-paystack-signature', value: signature });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\"event\":\"charge.success\",\"data\":{\"id\":\"{{paystackTransactionId}}\",\"reference\":\"{{paystackReference}}\"}}"
+            },
+            "url": "{{baseUrl}}/api/v1/webhooks/paystack"
+          }
+        },
+        {
+          "name": "Salary receipt list",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/salary/receipts?limit=25&offset=0"
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "if (pm.response.code === 200 && pm.response.json().items.length) { pm.collectionVariables.set('receiptId', pm.response.json().items[0].id); }"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Wallet statement CSV",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/wallets/{{walletId}}/statement.csv"
+          }
+        },
+        {
+          "name": "Salary receipt with persisted allocations",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/salary/receipts/{{receiptId}}"
+          }
+        },
+        {
+          "name": "Beneficiary transfer history",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/beneficiaries/{{beneficiaryId}}/transfers"
+          }
+        }
+      ]
+    },
+    {
+      "name": "5 - Admin views",
+      "description": "Log in separately as an administrator and set adminToken locally. Ordinary-user access should return 403.",
+      "item": [
+        {
+          "name": "Admin summary",
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{adminToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "url": "{{baseUrl}}/api/v1/admin/summary"
+          }
+        },
+        {
+          "name": "Admin users",
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{adminToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "url": "{{baseUrl}}/api/v1/admin/users?limit=25&offset=0"
+          }
+        },
+        {
+          "name": "Admin receipts",
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{adminToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "url": "{{baseUrl}}/api/v1/admin/salary-receipts?limit=25&offset=0"
+          }
+        },
+        {
+          "name": "Admin transfers",
+          "request": {
+            "method": "GET",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{adminToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "url": "{{baseUrl}}/api/v1/admin/transfers?limit=25&offset=0"
+          }
+        }
+      ]
+    }
+  ]
+}

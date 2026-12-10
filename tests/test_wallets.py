@@ -10,6 +10,7 @@ from sqlalchemy.pool import StaticPool
 from app.main import app
 from app.core.database import get_db
 from app.models.base import Base
+from tests.helpers import verify_latest_registered_email
 
 
 @pytest.fixture
@@ -62,6 +63,7 @@ def create_authenticated_user(client):
     )
 
     assert registration_response.status_code == 201
+    verify_latest_registered_email(client)
 
     login_response = client.post(
         "/api/v1/auth/login",

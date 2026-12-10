@@ -31,6 +31,8 @@ def get_or_create_user_account(
     )
 
     if account:
+        if account.wallet_id is not None or account.beneficiary_id is not None:
+            raise ValueError("User-level ledger account has an invalid destination.")
         return account
 
     name, normal_balance = account_settings[account_type]
@@ -71,7 +73,12 @@ def get_or_create_wallet_account(
     )
 
     if account:
-        if account.user_id != user_id:
+        if (
+            account.user_id != user_id
+            or account.account_type != "wallet_liability"
+            or account.wallet_id != wallet_id
+            or account.beneficiary_id is not None
+        ):
             raise ValueError("Wallet account ownership mismatch.")
         return account
 
@@ -112,7 +119,12 @@ def get_or_create_beneficiary_account(
     )
 
     if account:
-        if account.user_id != user_id:
+        if (
+            account.user_id != user_id
+            or account.account_type != "beneficiary_payable"
+            or account.beneficiary_id != beneficiary_id
+            or account.wallet_id is not None
+        ):
             raise ValueError("Beneficiary account ownership mismatch.")
         return account
 
@@ -177,7 +189,12 @@ def add_ledger_entry(
     amount_kobo: int,
     currency: str = "NGN",
 ) -> LedgerEntry:
-    transaction = db.get(LedgerTransaction, transaction_id)
+    transaction = db.scalar(
+        select(LedgerTransaction)
+        .where(LedgerTransaction.id == transaction_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
 
     if not transaction or transaction.status != "draft":
         raise ValueError("Entries can only be added to draft transactions.")
@@ -220,7 +237,12 @@ def post_ledger_transaction(
     db: Session,
     transaction_id: uuid.UUID,
 ) -> LedgerTransaction:
-    transaction = db.get(LedgerTransaction, transaction_id)
+    transaction = db.scalar(
+        select(LedgerTransaction)
+        .where(LedgerTransaction.id == transaction_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
 
     if not transaction:
         raise ValueError("Transaction not found.")
@@ -312,48 +334,29 @@ def reverse_ledger_transaction(
     transaction_id: uuid.UUID,
     description: str | None = None,
 ) -> LedgerTransaction:
-    original = db.get(LedgerTransaction, transaction_id)
-
-    if not original:
-        raise ValueError("Transaction not found.")
-
-    if original.status != "posted":
-        raise ValueError("Only posted transactions can be reversed.")
-
-    existing_reversal = db.scalar(
-        select(LedgerTransaction).where(
-            LedgerTransaction.reversal_of_id == transaction_id
-        )
+    original = db.scalar(
+        select(LedgerTransaction)
+        .where(LedgerTransaction.id == transaction_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
-
-    if existing_reversal:
-        raise ValueError("This transaction has already been reversed.")
-
-    original_entries = db.scalars(
-        select(LedgerEntry).where(
-            LedgerEntry.transaction_id == transaction_id
-        )
-    ).all()
-
-
-def reverse_ledger_transaction(
-    db: Session,
-    transaction_id: uuid.UUID,
-    description: str | None = None,
-) -> LedgerTransaction:
-    original = db.get(LedgerTransaction, transaction_id)
 
     if not original:
         raise ValueError("Transaction not found.")
 
     existing_reversal = db.scalar(
-        select(LedgerTransaction).where(
-            LedgerTransaction.reversal_of_id == transaction_id
-        )
+        select(LedgerTransaction)
+        .where(LedgerTransaction.reversal_of_id == transaction_id)
+        .with_for_update()
     )
 
-    if existing_reversal:
-        raise ValueError("This transaction has already been reversed.")
+    if existing_reversal is not None:
+        if original.status == "reversed" and existing_reversal.status == "posted":
+            return existing_reversal
+        raise ValueError("An inconsistent reversal record already exists.")
+
+    if original.status == "reversed":
+        raise ValueError("Reversed transaction has no posted reversal record.")
 
     if original.status != "posted":
         raise ValueError("Only posted transactions can be reversed.")

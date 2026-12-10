@@ -2,6 +2,8 @@
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
+from app.schemas.split_rule import AllocationPreviewRequest, AllocationPreviewResponse
+from app.services.split_rule_service import preview_user_allocations
 
 from app.core.database import get_db
 from app.core.dependencies import get_current_user
@@ -92,3 +94,16 @@ def change_rule_status(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/preview", response_model=AllocationPreviewResponse)
+def preview_rules(
+    request: AllocationPreviewRequest,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    require_regular_user(current_user)
+    try:
+        return preview_user_allocations(db, current_user.id, request.salary_kobo)
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error

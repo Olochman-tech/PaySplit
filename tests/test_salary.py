@@ -2,6 +2,8 @@ import hashlib
 import hmac
 import json
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 
 import pytest
 
@@ -16,6 +18,14 @@ from app.models.base import Base
 from app.models.user import User
 from app.models.kyc import KYC
 from app.models.salary_receipt import SalaryReceipt
+from app.models.webhook_event import WebhookEvent
+from app.models.ledger import LedgerAccount, LedgerEntry, LedgerTransaction
+from app.models.salary_allocation import SalaryAllocation, SalaryAllocationExecution
+from app.models.salary_recovery_audit import SalaryReceiptRecoveryAudit
+from app.models.split_rule import SplitRule
+from app.models.wallet import Wallet
+from app.core.security import create_access_token
+from tests.helpers import verify_latest_registered_email
 
 
 @pytest.fixture
@@ -67,6 +77,7 @@ def register_and_login(client):
     )
 
     assert registration.status_code == 201
+    verify_latest_registered_email(client)
 
     login = client.post(
         "/api/v1/auth/login",
@@ -186,6 +197,22 @@ def test_paystack_webhook_verifies_and_deduplicates_payment(
             status="pending"
         )
         db.add(receipt)
+        wallet = Wallet(
+            user_id=user.id,
+            name="Savings",
+            category="Savings",
+        )
+        db.add(wallet)
+        db.flush()
+        db.add(SplitRule(
+            user_id=user.id,
+            destination_type="wallet",
+            destination_id=wallet.id,
+            allocation_type="percentage",
+            value=20,
+            priority=1,
+            status="active",
+        ))
         db.commit()
 
     def mock_verify_transaction(reference):
@@ -242,6 +269,39 @@ def test_paystack_webhook_verifies_and_deduplicates_payment(
         assert receipt.status == "received"
         assert receipt.provider_transaction_id == "987654"
         assert receipt.received_at is not None
+        ledger_transaction = db.query(LedgerTransaction).filter(
+            LedgerTransaction.idempotency_key == f"salary-receipt:{receipt.id}"
+        ).one()
+        assert ledger_transaction.status == "posted"
+        assert ledger_transaction.transaction_type == "salary_received"
+        entries = db.query(LedgerEntry).filter(
+            LedgerEntry.transaction_id == ledger_transaction.id
+        ).all()
+        assert len(entries) == 2
+        assert {(entry.entry_type, entry.amount_kobo) for entry in entries} == {
+            ("debit", 250000), ("credit", 250000)
+        }
+        accounts = {
+            account.id: account.account_type
+            for account in db.query(LedgerAccount).all()
+        }
+        assert {accounts[entry.account_id]: entry.entry_type for entry in entries} == {
+            "collection_asset": "debit",
+            "unallocated_liability": "credit",
+        }
+        execution = db.query(SalaryAllocationExecution).filter_by(
+            salary_receipt_id=receipt.id
+        ).one()
+        assert execution.status == "ready"
+        assert execution.salary_kobo == 250000
+        assert execution.total_allocated_kobo == 50000
+        assert execution.remaining_kobo == 200000
+        allocations = db.query(SalaryAllocation).filter_by(
+            execution_id=execution.id
+        ).all()
+        assert len(allocations) == 1
+        assert allocations[0].allocated_kobo == 50000
+        assert allocations[0].status == "allocated"
 
     duplicate = client.post(
         "/api/v1/webhooks/paystack",
@@ -251,3 +311,540 @@ def test_paystack_webhook_verifies_and_deduplicates_payment(
 
     assert duplicate.status_code == 200
     assert duplicate.json()["status"] == "duplicate"
+
+    with SessionLocal() as db:
+        assert db.query(LedgerTransaction).filter_by(
+            idempotency_key=f"salary-receipt:{receipt.id}"
+        ).count() == 1
+        assert db.query(SalaryAllocationExecution).filter_by(
+            salary_receipt_id=receipt.id
+        ).count() == 1
+
+
+def test_failed_allocation_rolls_back_and_retry_posts_once(
+    salary_test_environment,
+    monkeypatch,
+):
+    client, SessionLocal = salary_test_environment
+    secret = "test-paystack-secret"
+    monkeypatch.setenv("PAYSTACK_SECRET_KEY", secret)
+    user_id, receipt_id = create_pending_receipt(SessionLocal)
+
+    monkeypatch.setattr(
+        "app.api.paystack_webhook.verify_transaction",
+        lambda reference: {
+            "status": "success", "reference": "PAY-RETRY", "amount": 120000,
+            "currency": "NGN", "id": 765,
+        },
+    )
+
+    def failing_evaluation(*args, **kwargs):
+        raise RuntimeError("temporary allocation persistence failure")
+
+    monkeypatch.setattr(
+        "app.services.salary_processing.evaluate_allocations",
+        failing_evaluation,
+    )
+    first = post_salary_webhook(client, secret, "PAY-RETRY", 765)
+    assert first.status_code == 503
+
+    with SessionLocal() as db:
+        assert db.get(SalaryReceipt, receipt_id).status == "pending"
+        assert db.query(LedgerTransaction).count() == 0
+        assert db.query(SalaryAllocationExecution).count() == 0
+
+    monkeypatch.undo()
+    monkeypatch.setenv("PAYSTACK_SECRET_KEY", secret)
+    monkeypatch.setattr(
+        "app.api.paystack_webhook.verify_transaction",
+        lambda reference: {
+            "status": "success", "reference": "PAY-RETRY", "amount": 120000,
+            "currency": "NGN", "id": 765,
+        },
+    )
+    retried = post_salary_webhook(client, secret, "PAY-RETRY", 765)
+    assert retried.status_code == 200
+    assert retried.json()["status"] == "success"
+    with SessionLocal() as db:
+        receipt = db.get(SalaryReceipt, receipt_id)
+        assert receipt.user_id == user_id
+        assert receipt.status == "received"
+        assert db.query(LedgerTransaction).count() == 1
+        assert db.query(LedgerEntry).count() == 2
+        assert db.query(SalaryAllocationExecution).count() == 1
+
+
+def test_no_active_rules_persists_empty_execution_and_no_overallocation(
+    salary_test_environment,
+    monkeypatch,
+):
+    client, SessionLocal = salary_test_environment
+    secret = "test-paystack-secret"
+    monkeypatch.setenv("PAYSTACK_SECRET_KEY", secret)
+    _, receipt_id = create_pending_receipt(SessionLocal, reference="PAY-NORULES")
+    monkeypatch.setattr(
+        "app.api.paystack_webhook.verify_transaction",
+        lambda reference: {
+            "status": "success", "reference": reference, "amount": 120000,
+            "currency": "NGN", "id": 321,
+        },
+    )
+    assert post_salary_webhook(client, secret, "PAY-NORULES", 321).status_code == 200
+
+    with SessionLocal() as db:
+        execution = db.query(SalaryAllocationExecution).filter_by(
+            salary_receipt_id=receipt_id
+        ).one()
+        assert execution.total_allocated_kobo == 0
+        assert execution.remaining_kobo == 120000
+        assert db.query(SalaryAllocation).filter_by(execution_id=execution.id).count() == 0
+
+
+def test_persisted_allocations_never_exceed_confirmed_salary(
+    salary_test_environment,
+    monkeypatch,
+):
+    client, SessionLocal = salary_test_environment
+    secret = "test-paystack-secret"
+    monkeypatch.setenv("PAYSTACK_SECRET_KEY", secret)
+    user_id, receipt_id = create_pending_receipt(SessionLocal, reference="PAY-CAP")
+    with SessionLocal() as db:
+        for priority, allocation_type, value in [
+            (1, "percentage", 80),
+            (2, "fixed", 50000),
+            (3, "percentage", 80),
+        ]:
+            wallet = Wallet(
+                user_id=user_id, name=f"Wallet {priority}", category="Savings"
+            )
+            db.add(wallet)
+            db.flush()
+            db.add(SplitRule(
+                user_id=user_id,
+                destination_type="wallet",
+                destination_id=wallet.id,
+                allocation_type=allocation_type,
+                value=value,
+                priority=priority,
+                status="active",
+            ))
+        db.commit()
+    monkeypatch.setattr(
+        "app.api.paystack_webhook.verify_transaction",
+        lambda reference: {
+            "status": "success", "reference": reference, "amount": 120000,
+            "currency": "NGN", "id": 654,
+        },
+    )
+
+    response = post_salary_webhook(client, secret, "PAY-CAP", 654)
+    assert response.status_code == 200
+    with SessionLocal() as db:
+        execution = db.query(SalaryAllocationExecution).filter_by(
+            salary_receipt_id=receipt_id
+        ).one()
+        allocations = db.query(SalaryAllocation).filter_by(
+            execution_id=execution.id
+        ).all()
+        assert sum(item.allocated_kobo for item in allocations) == execution.total_allocated_kobo
+        assert execution.total_allocated_kobo <= execution.salary_kobo
+        assert execution.remaining_kobo + execution.total_allocated_kobo == execution.salary_kobo
+        assert [item.status for item in sorted(allocations, key=lambda item: item.priority)] == [
+            "allocated", "skipped", "skipped"
+        ]
+
+
+def test_concurrent_duplicate_webhooks_create_one_salary_posting(
+    tmp_path, monkeypatch
+):
+    database_path = tmp_path / "concurrent-webhooks.sqlite"
+    engine = create_engine(
+        f"sqlite:///{database_path}",
+        connect_args={"check_same_thread": False, "timeout": 10},
+    )
+    Base.metadata.create_all(bind=engine)
+    TestingSessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+
+    def override_get_db():
+        db = TestingSessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    secret = "test-paystack-secret"
+    monkeypatch.setenv("PAYSTACK_SECRET_KEY", secret)
+    monkeypatch.setattr(
+        "app.api.paystack_webhook.verify_transaction",
+        lambda reference: {
+            "status": "success", "reference": reference, "amount": 120000,
+            "currency": "NGN", "id": 777,
+        },
+    )
+    with TestingSessionLocal() as db:
+        user = User(
+            first_name="Concurrent", last_name="Tester",
+            email=f"concurrent-{uuid.uuid4().hex}@example.com",
+            password_hash="test-password-hash",
+        )
+        db.add(user)
+        db.flush()
+        receipt = SalaryReceipt(
+            user_id=user.id, provider="paystack", provider_reference="PAY-CONCURRENT",
+            amount_kobo=120000, currency="NGN", status="pending",
+        )
+        db.add(receipt)
+        db.commit()
+        receipt_id = receipt.id
+
+    try:
+        with TestClient(app) as client_one, TestClient(app) as client_two:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                futures = [
+                    pool.submit(post_salary_webhook, client_one, secret, "PAY-CONCURRENT", 777),
+                    pool.submit(post_salary_webhook, client_two, secret, "PAY-CONCURRENT", 777),
+                ]
+                responses = [future.result() for future in futures]
+            assert all(response.status_code in {200, 503} for response in responses)
+            if any(response.status_code == 503 for response in responses):
+                # A transient SQLite write-lock response is safely retried; the
+                # receipt lock and uniqueness keys still permit only one post.
+                retry = client_one.post(
+                    "/api/v1/webhooks/paystack",
+                    content=json.dumps({
+                        "event": "charge.success",
+                        "data": {"reference": "PAY-CONCURRENT", "id": 777},
+                    }).encode("utf-8"),
+                    headers={
+                        "x-paystack-signature": hmac.new(
+                            secret.encode("utf-8"),
+                            json.dumps({
+                                "event": "charge.success",
+                                "data": {"reference": "PAY-CONCURRENT", "id": 777},
+                            }).encode("utf-8"),
+                            hashlib.sha512,
+                        ).hexdigest(),
+                    },
+                )
+                assert retry.status_code == 200
+        with TestingSessionLocal() as db:
+            assert db.get(SalaryReceipt, receipt_id).status == "received"
+            assert db.query(LedgerTransaction).filter_by(
+                idempotency_key=f"salary-receipt:{receipt_id}"
+            ).count() == 1
+            assert db.query(LedgerEntry).count() == 2
+            assert db.query(SalaryAllocationExecution).filter_by(
+                salary_receipt_id=receipt_id
+            ).count() == 1
+    finally:
+        app.dependency_overrides.clear()
+        Base.metadata.drop_all(bind=engine)
+        engine.dispose()
+
+
+def test_only_admin_can_reprocess_verified_pending_receipts(
+    salary_test_environment,
+):
+    client, SessionLocal = salary_test_environment
+    with SessionLocal() as db:
+        user = User(
+            first_name="Receipt", last_name="Owner",
+            email=f"receipt-owner-{uuid.uuid4().hex}@example.com",
+            password_hash="test-password-hash",
+            role="user",
+        )
+        db.add(user)
+        db.flush()
+        receipt = SalaryReceipt(
+            user_id=user.id,
+            provider="paystack",
+            provider_reference="PAY-ADMIN-AUTH",
+            provider_transaction_id="txn-admin-auth",
+            provider_verified_at=datetime.now(timezone.utc),
+            amount_kobo=120000,
+            currency="NGN",
+            status="pending",
+        )
+        db.add(receipt)
+        db.commit()
+        receipt_id = receipt.id
+        token = create_access_token(user.id)
+
+    response = client.post(
+        f"/api/v1/salary/admin/receipts/{receipt_id}/reprocess",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert response.status_code == 403
+    with SessionLocal() as db:
+        assert db.get(SalaryReceipt, receipt_id).status == "pending"
+        assert db.query(LedgerTransaction).count() == 0
+
+
+def test_admin_recovers_verified_receipt_after_rule_correction_once(
+    salary_test_environment,
+    monkeypatch,
+):
+    client, SessionLocal = salary_test_environment
+    with SessionLocal() as db:
+        owner = User(
+            first_name="Receipt", last_name="Owner",
+            email=f"recovery-owner-{uuid.uuid4().hex}@example.com",
+            password_hash="test-password-hash",
+        )
+        admin = User(
+            first_name="System", last_name="Admin",
+            email=f"admin-{uuid.uuid4().hex}@example.com",
+            password_hash="test-password-hash",
+            role="admin",
+        )
+        db.add_all([owner, admin])
+        db.flush()
+        receipt = SalaryReceipt(
+            user_id=owner.id,
+            provider="paystack",
+            provider_reference="PAY-ADMIN-RECOVERY",
+            provider_transaction_id="txn-admin-recovery",
+            provider_verified_at=datetime.now(timezone.utc),
+            amount_kobo=120000,
+            currency="NGN",
+            status="pending",
+        )
+        wallet = Wallet(user_id=owner.id, name="Recovery wallet", category="Savings")
+        db.add_all([receipt, wallet])
+        db.flush()
+        rule = SplitRule(
+            user_id=owner.id,
+            destination_type="wallets",
+            destination_id=uuid.uuid4(),
+            allocation_type="fixed",
+            value=50000,
+            priority=1,
+            status="active",
+        )
+        db.add(rule)
+        db.commit()
+        receipt_id = receipt.id
+        rule_id = rule.id
+        wallet_id = wallet.id
+        admin_token = create_access_token(admin.id)
+
+    def unexpected_provider_call(*args, **kwargs):
+        raise AssertionError("Recovery must not call the payment provider.")
+
+    monkeypatch.setattr(
+        "app.api.paystack_webhook.verify_transaction",
+        unexpected_provider_call,
+    )
+    headers = {"Authorization": f"Bearer {admin_token}"}
+    endpoint = f"/api/v1/salary/admin/receipts/{receipt_id}/reprocess"
+    rejected = client.post(endpoint, headers=headers)
+    assert rejected.status_code == 409
+    with SessionLocal() as db:
+        assert db.get(SalaryReceipt, receipt_id).status == "pending"
+        assert db.query(LedgerTransaction).count() == 0
+        assert db.query(SalaryAllocationExecution).filter_by(
+            salary_receipt_id=receipt_id
+        ).count() == 0
+        failed_audit = db.query(SalaryReceiptRecoveryAudit).filter_by(
+            salary_receipt_id=receipt_id
+        ).one()
+        assert failed_audit.admin_user_id == admin.id
+        assert failed_audit.status == "failed"
+        assert failed_audit.failure_code == "invalid_recovery_state"
+        assert failed_audit.completed_at is not None
+
+        rule = db.get(SplitRule, rule_id)
+        rule.destination_type = "wallet"
+        rule.destination_id = wallet_id
+        db.commit()
+
+    recovered = client.post(endpoint, headers=headers)
+    assert recovered.status_code == 200
+    assert recovered.json()["status"] == "success"
+    duplicate = client.post(endpoint, headers=headers)
+    assert duplicate.status_code == 200
+    assert duplicate.json()["status"] == "duplicate"
+
+    with SessionLocal() as db:
+        assert db.get(SalaryReceipt, receipt_id).status == "received"
+        assert db.query(LedgerTransaction).filter_by(
+            idempotency_key=f"salary-receipt:{receipt_id}"
+        ).count() == 1
+        assert db.query(LedgerEntry).count() == 4
+        wallet_allocation = db.query(SalaryAllocation).one()
+        assert wallet_allocation.fulfillment_status == "success"
+        assert db.query(LedgerTransaction).filter_by(
+            idempotency_key=f"salary-wallet-allocation:{wallet_allocation.id}"
+        ).count() == 1
+        assert db.query(SalaryAllocationExecution).filter_by(
+            salary_receipt_id=receipt_id
+        ).count() == 1
+        assert db.query(SalaryAllocation).count() == 1
+        audits = db.query(SalaryReceiptRecoveryAudit).filter_by(
+            salary_receipt_id=receipt_id
+        ).all()
+        assert len(audits) == 3
+        assert {audit.status for audit in audits} == {
+            "failed", "succeeded", "duplicate"
+        }
+        assert all(audit.admin_user_id == admin.id for audit in audits)
+
+
+def test_signed_webhook_failure_can_be_recovered_and_audited_end_to_end(
+    salary_test_environment,
+    monkeypatch,
+):
+    client, SessionLocal = salary_test_environment
+    secret = "test-paystack-secret"
+    monkeypatch.setenv("PAYSTACK_SECRET_KEY", secret)
+
+    with SessionLocal() as db:
+        owner = User(
+            first_name="Webhook", last_name="Owner",
+            email=f"webhook-owner-{uuid.uuid4().hex}@example.com",
+            password_hash="test-password-hash",
+        )
+        admin = User(
+            first_name="Recovery", last_name="Admin",
+            email=f"recovery-admin-{uuid.uuid4().hex}@example.com",
+            password_hash="test-password-hash",
+            role="admin",
+        )
+        db.add_all([owner, admin])
+        db.flush()
+        receipt = SalaryReceipt(
+            user_id=owner.id,
+            provider="paystack",
+            provider_reference="PAY-INTEGRATION-RECOVERY",
+            amount_kobo=180000,
+            currency="NGN",
+            status="pending",
+        )
+        wallet = Wallet(
+            user_id=owner.id,
+            name="Emergency",
+            category="Emergency",
+        )
+        db.add_all([receipt, wallet])
+        db.flush()
+        rule = SplitRule(
+            user_id=owner.id,
+            destination_type="wallets",
+            destination_id=uuid.uuid4(),
+            allocation_type="percentage",
+            value=25,
+            priority=1,
+            status="active",
+        )
+        db.add(rule)
+        db.commit()
+        receipt_id = receipt.id
+        rule_id = rule.id
+        wallet_id = wallet.id
+        admin_token = create_access_token(admin.id)
+        admin_id = admin.id
+
+    monkeypatch.setattr(
+        "app.api.paystack_webhook.verify_transaction",
+        lambda reference: {
+            "status": "success",
+            "reference": reference,
+            "amount": 180000,
+            "currency": "NGN",
+            "id": 87654321,
+        },
+    )
+    webhook_failure = post_salary_webhook(
+        client, secret, "PAY-INTEGRATION-RECOVERY", 87654321
+    )
+    assert webhook_failure.status_code == 409
+
+    with SessionLocal() as db:
+        receipt = db.get(SalaryReceipt, receipt_id)
+        assert receipt.status == "pending"
+        assert receipt.provider_transaction_id == "87654321"
+        assert receipt.provider_verified_at is not None
+        assert db.query(LedgerTransaction).count() == 0
+        assert db.query(LedgerEntry).count() == 0
+        assert db.query(SalaryAllocationExecution).filter_by(
+            salary_receipt_id=receipt_id
+        ).count() == 0
+        assert db.query(SalaryAllocation).count() == 0
+        assert db.query(WebhookEvent).filter_by(
+            provider="paystack",
+            event_id="PAY-INTEGRATION-RECOVERY",
+        ).count() == 0
+
+        rule = db.get(SplitRule, rule_id)
+        rule.destination_type = "wallet"
+        rule.destination_id = wallet_id
+        db.commit()
+
+    endpoint = f"/api/v1/salary/admin/receipts/{receipt_id}/reprocess"
+    headers = {"Authorization": f"Bearer {admin_token}"}
+    recovered = client.post(endpoint, headers=headers)
+    assert recovered.status_code == 200
+    repeated = client.post(endpoint, headers=headers)
+    assert repeated.status_code == 200
+    assert repeated.json()["status"] == "duplicate"
+
+    with SessionLocal() as db:
+        receipt = db.get(SalaryReceipt, receipt_id)
+        assert receipt.status == "received"
+        assert db.query(LedgerTransaction).filter_by(
+            idempotency_key=f"salary-receipt:{receipt_id}"
+        ).count() == 1
+        transaction = db.query(LedgerTransaction).filter_by(
+            idempotency_key=f"salary-receipt:{receipt_id}"
+        ).one()
+        assert db.query(LedgerEntry).filter_by(
+            transaction_id=transaction.id
+        ).count() == 2
+        assert db.query(SalaryAllocationExecution).filter_by(
+            salary_receipt_id=receipt_id
+        ).count() == 1
+        assert db.query(SalaryAllocation).count() == 1
+        event = db.query(WebhookEvent).filter_by(
+            provider="paystack",
+            event_id="PAY-INTEGRATION-RECOVERY",
+        ).one()
+        assert event.status == "processed"
+        audits = db.query(SalaryReceiptRecoveryAudit).filter_by(
+            salary_receipt_id=receipt_id
+        ).all()
+        assert len(audits) == 2
+        assert {audit.status for audit in audits} == {"succeeded", "duplicate"}
+        assert {audit.admin_user_id for audit in audits} == {admin_id}
+
+
+def create_pending_receipt(SessionLocal, reference="PAY-RETRY"):
+    with SessionLocal() as db:
+        user = User(
+            first_name="Retry", last_name="Tester",
+            email=f"retry-{uuid.uuid4().hex}@example.com",
+            password_hash="test-password-hash",
+        )
+        db.add(user)
+        db.flush()
+        receipt = SalaryReceipt(
+            user_id=user.id, provider="paystack", provider_reference=reference,
+            amount_kobo=120000, currency="NGN", status="pending",
+        )
+        db.add(receipt)
+        db.commit()
+        return user.id, receipt.id
+
+
+def post_salary_webhook(client, secret, reference, transaction_id):
+    payload = {
+        "event": "charge.success",
+        "data": {"reference": reference, "id": transaction_id},
+    }
+    body = json.dumps(payload).encode("utf-8")
+    signature = hmac.new(secret.encode("utf-8"), body, hashlib.sha512).hexdigest()
+    return client.post(
+        "/api/v1/webhooks/paystack",
+        content=body,
+        headers={"x-paystack-signature": signature, "content-type": "application/json"},
+    )

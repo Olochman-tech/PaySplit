@@ -54,3 +54,7 @@ from app.models.split_rule import SplitRule
 from app.models.ledger import LedgerAccount, LedgerTransaction, LedgerEntry
 
 from app.models.salary_receipt import SalaryReceipt
+from app.models.salary_allocation import SalaryAllocationExecution, SalaryAllocation
+from app.models.salary_recovery_audit import SalaryReceiptRecoveryAudit
+from app.models.beneficiary_transfer import BeneficiaryTransfer
+from app.models.email_action_token import EmailActionToken
