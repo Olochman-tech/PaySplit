@@ -61,7 +61,6 @@ def update_user_profile(
 
         if field in ("first_name", "last_name"):
             value = value.strip()
-
         elif field == "country_code":
             value = value.upper()
 
