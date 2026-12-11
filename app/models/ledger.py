@@ -10,10 +10,10 @@ from sqlalchemy import (
     String,
     Uuid,
     UniqueConstraint,
-    text,
     DDL,
     event,
     func,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -29,13 +29,9 @@ class LedgerAccount(Base):
             name="ck_ledger_account_normal_balance",
         ),
         CheckConstraint(
-            "account_type IN ('collection_asset', 'unallocated_liability', "
-            "'wallet_liability', 'beneficiary_payable', 'platform_asset')",
+            "account_type IN ('collection_asset', 'wallet_liability', "
+            "'unallocated_liability', 'beneficiary_payable', 'platform_asset')",
             name="ck_ledger_account_type",
-        ),
-        CheckConstraint(
-            "wallet_id IS NULL OR beneficiary_id IS NULL",
-            name="ck_ledger_account_single_destination",
         ),
         CheckConstraint(
             "(account_type IN ('collection_asset', 'unallocated_liability') "
@@ -48,10 +44,12 @@ class LedgerAccount(Base):
             "AND wallet_id IS NULL AND beneficiary_id IS NULL)",
             name="ck_ledger_account_destination_type",
         ),
+        CheckConstraint(
+            "wallet_id IS NULL OR beneficiary_id IS NULL",
+            name="ck_ledger_account_single_destination",
+        ),
         UniqueConstraint("wallet_id", name="uq_ledger_account_wallet"),
         UniqueConstraint("beneficiary_id", name="uq_ledger_account_beneficiary"),
-        # Global rows (user_id NULL) have no platform_asset uniqueness rule.
-        # The scope of platform_asset accounts remains intentionally undefined.
         Index(
             "uq_ledger_user_account_type",
             "user_id",
@@ -270,9 +268,10 @@ class LedgerEntry(Base):
     )
 
 
-# SQLite's metadata test schema gets equivalent protections to the PostgreSQL
-# triggers installed by the Alembic migration. PostgreSQL trigger definitions
-# live in migrations so production enforcement is explicit and versioned.
+# SQLite test and local metadata-created schemas enforce the same posted-ledger
+# protections as PostgreSQL migrations. Reversal validation compares grouped
+# entry counts in both directions so repeated, identical journal lines cannot
+# be lost through set-based comparison.
 event.listen(
     LedgerTransaction.__table__,
     "after_create",
@@ -286,13 +285,14 @@ event.listen(
     """).execute_if(dialect="sqlite"),
 )
 event.listen(
-    LedgerTransaction.__table__,
+    LedgerEntry.__table__,
     "after_create",
     DDL("""
     CREATE TRIGGER trg_ledger_transactions_posted_immutable_update
     BEFORE UPDATE ON ledger_transactions
     WHEN OLD.status IN ('posted', 'reversed') AND NOT (
-        OLD.status = 'posted' AND NEW.status = 'reversed'
+        OLD.status = 'posted'
+        AND NEW.status = 'reversed'
         AND OLD.id IS NEW.id
         AND OLD.user_id IS NEW.user_id
         AND OLD.reversal_of_id IS NEW.reversal_of_id
@@ -302,14 +302,55 @@ event.listen(
         AND OLD.description IS NEW.description
         AND OLD.created_at IS NEW.created_at
         AND OLD.posted_at IS NEW.posted_at
+        AND EXISTS (
+            SELECT 1
+            FROM ledger_transactions AS reversal
+            WHERE reversal.reversal_of_id = OLD.id
+              AND reversal.status = 'posted'
+              AND reversal.transaction_type = 'reversal'
+              AND reversal.user_id IS OLD.user_id
+              AND reversal.posted_at IS NOT NULL
+              AND (SELECT COUNT(*) FROM ledger_entries
+                   WHERE transaction_id = OLD.id) >= 2
+              AND NOT EXISTS (
+                  SELECT account_id,
+                         CASE entry_type WHEN 'debit' THEN 'credit' ELSE 'debit' END,
+                         amount_kobo, currency, COUNT(*)
+                  FROM ledger_entries
+                  WHERE transaction_id = OLD.id
+                  GROUP BY account_id,
+                           CASE entry_type WHEN 'debit' THEN 'credit' ELSE 'debit' END,
+                           amount_kobo, currency
+                  EXCEPT
+                  SELECT account_id, entry_type, amount_kobo, currency, COUNT(*)
+                  FROM ledger_entries
+                  WHERE transaction_id = reversal.id
+                  GROUP BY account_id, entry_type, amount_kobo, currency
+              )
+              AND NOT EXISTS (
+                  SELECT account_id, entry_type, amount_kobo, currency, COUNT(*)
+                  FROM ledger_entries
+                  WHERE transaction_id = reversal.id
+                  GROUP BY account_id, entry_type, amount_kobo, currency
+                  EXCEPT
+                  SELECT account_id,
+                         CASE entry_type WHEN 'debit' THEN 'credit' ELSE 'debit' END,
+                         amount_kobo, currency, COUNT(*)
+                  FROM ledger_entries
+                  WHERE transaction_id = OLD.id
+                  GROUP BY account_id,
+                           CASE entry_type WHEN 'debit' THEN 'credit' ELSE 'debit' END,
+                           amount_kobo, currency
+              )
+        )
     )
     BEGIN
-        SELECT RAISE(ABORT, 'posted ledger transaction is immutable');
+        SELECT RAISE(ABORT, 'posted ledger transaction is immutable or lacks a valid reversal journal');
     END
     """).execute_if(dialect="sqlite"),
 )
 event.listen(
-    LedgerTransaction.__table__,
+    LedgerEntry.__table__,
     "after_create",
     DDL("""
     CREATE TRIGGER trg_ledger_transactions_posted_immutable_delete
@@ -338,7 +379,7 @@ event.listen(
     DDL("""
     CREATE TRIGGER trg_ledger_entries_update_only_draft
     BEFORE UPDATE ON ledger_entries
-    WHEN NEW.transaction_id != OLD.transaction_id
+    WHEN NEW.transaction_id IS NOT OLD.transaction_id
       OR COALESCE((SELECT status FROM ledger_transactions WHERE id = OLD.transaction_id), '') != 'draft'
       OR COALESCE((SELECT status FROM ledger_transactions WHERE id = NEW.transaction_id), '') != 'draft'
     BEGIN

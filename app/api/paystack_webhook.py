@@ -1,7 +1,6 @@
 import hashlib
 import hmac
 import json
-import os
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
@@ -10,6 +9,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
+from app.core.paystack_config import (
+    PaystackConfigurationError,
+    get_paystack_secret_key,
+)
 from app.models.salary_receipt import SalaryReceipt
 from app.models.webhook_event import WebhookEvent
 from app.providers.paystack import PaystackAPIError, verify_transaction, verify_transfer
@@ -36,10 +39,16 @@ async def handle_paystack_webhook(
         alias="x-paystack-signature"
     )
 ):
-    secret = os.getenv("PAYSTACK_SECRET_KEY")
-
-    if not secret or not paystack_signature:
+    if not paystack_signature:
         raise HTTPException(status_code=401, detail="Invalid webhook signature.")
+
+    try:
+        secret = get_paystack_secret_key()
+    except PaystackConfigurationError as error:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid webhook signature.",
+        ) from error
 
     body = await request.body()
     expected_signature = hmac.new(

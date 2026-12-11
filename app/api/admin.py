@@ -55,7 +55,7 @@ def list_users(
 
 @router.get("/salary-receipts", response_model=Page[SalaryReceiptItem])
 def list_all_salary_receipts(
-    status_filter: Literal["pending", "received", "initialization_failed"] | None = Query(
+    status_filter: Literal["pending", "received", "initialization_failed", "failed"] | None = Query(
         default=None, alias="status"
     ),
     user_id: uuid.UUID | None = None,

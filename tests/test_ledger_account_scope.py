@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 from sqlalchemy import create_engine, text
+from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -79,6 +80,24 @@ def test_user_level_account_type_is_unique_per_user(db):
             db.add(duplicate)
             db.flush()
     assert db.get(LedgerAccount, first.id) is not None
+
+
+def test_user_level_account_index_has_matching_sqlite_and_postgresql_predicates():
+    index = next(
+        index for index in LedgerAccount.__table__.indexes
+        if index.name == "uq_ledger_user_account_type"
+    )
+
+    assert index.unique is True
+    expected = "user_id IS NOT NULL AND wallet_id IS NULL AND beneficiary_id IS NULL"
+    assert str(index.dialect_options["sqlite"]["where"]) == expected
+    assert str(index.dialect_options["postgresql"]["where"]) == expected
+    assert "unallocated_liability" in str(
+        next(
+            constraint for constraint in LedgerAccount.__table__.constraints
+            if constraint.name == "ck_ledger_account_destination_type"
+        ).sqltext
+    )
 
 
 def test_different_users_can_have_same_user_level_account_type(db):

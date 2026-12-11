@@ -1,3 +1,4 @@
+
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -7,10 +8,8 @@ from app.core.security import hash_password, verify_password
 
 
 def register_user(db: Session, user_data: UserCreate) -> User:
-    email = user_data.email.lower()
-
     existing_user = db.scalar(
-        select(User).where(User.email == email)
+        select(User).where(User.email == user_data.email.lower())
     )
 
     if existing_user:
@@ -19,7 +18,7 @@ def register_user(db: Session, user_data: UserCreate) -> User:
     new_user = User(
         first_name=user_data.first_name.strip(),
         last_name=user_data.last_name.strip(),
-        email=email,
+        email=user_data.email.lower(),
         password_hash=hash_password(user_data.password)
     )
 
@@ -33,16 +32,13 @@ def register_user(db: Session, user_data: UserCreate) -> User:
 def authenticate_user(
     db: Session,
     email: str,
-    password: str
+    password: str,
 ) -> User | None:
     user = db.scalar(
         select(User).where(User.email == email.lower())
     )
 
-    if user is None:
-        return None
-
-    if not verify_password(password, user.password_hash):
+    if user is None or not verify_password(password, user.password_hash):
         return None
 
     return user
@@ -51,7 +47,7 @@ def authenticate_user(
 def update_user_profile(
     db: Session,
     user: User,
-    profile_data: UserProfileUpdate
+    profile_data: UserProfileUpdate,
 ) -> User:
     changes = profile_data.model_dump(exclude_unset=True)
 
@@ -68,5 +64,4 @@ def update_user_profile(
 
     db.commit()
     db.refresh(user)
-
     return user

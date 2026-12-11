@@ -3,6 +3,7 @@ import uuid
 
 import pytest
 from sqlalchemy import create_engine
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -58,6 +59,30 @@ def create_user(db):
     db.flush()
 
     return user
+
+
+def _posted_salary_journal(db, user, collection, unallocated):
+    transaction = create_ledger_transaction(db, user.id, "salary_received")
+    add_ledger_entry(db, transaction.id, collection.id, "debit", 100000)
+    add_ledger_entry(db, transaction.id, unallocated.id, "credit", 100000)
+    post_ledger_transaction(db, transaction.id)
+    db.flush()
+    return transaction
+
+
+def test_reversal_relationship_matches_existing_migration(db):
+    column = LedgerTransaction.__table__.c.reversal_of_id
+    foreign_key = next(iter(column.foreign_keys))
+    unique = next(
+        constraint
+        for constraint in LedgerTransaction.__table__.constraints
+        if constraint.name == "uq_ledger_transaction_reversal"
+    )
+
+    assert column.nullable is True
+    assert foreign_key.target_fullname == "ledger_transactions.id"
+    assert foreign_key.ondelete == "RESTRICT"
+    assert tuple(column.name for column in unique.columns) == ("reversal_of_id",)
 
 
 def test_post_balanced_transaction_and_calculate_balances(db):
@@ -207,8 +232,70 @@ def test_reversal_creates_new_entries_and_restores_balances(db):
     assert get_account_balance(db, collection.id) == 0
     assert get_account_balance(db, unallocated.id) == 0
 
-    repeated_reversal = reverse_ledger_transaction(db, transaction.id)
-    assert repeated_reversal.id == reversal.id
-    assert db.query(LedgerTransaction).filter(
-        LedgerTransaction.reversal_of_id == transaction.id
-    ).count() == 1
+    assert reverse_ledger_transaction(db, transaction.id) is reversal
+
+
+@pytest.mark.parametrize("invalid_case", ["owner", "type", "entries"])
+def test_posted_transaction_rejects_invalid_reversal_journal(db, invalid_case):
+    user = create_user(db)
+    collection = get_or_create_user_account(db, user.id, "collection_asset")
+    unallocated = get_or_create_user_account(db, user.id, "unallocated_liability")
+    original = _posted_salary_journal(db, user, collection, unallocated)
+
+    reversal_user = create_user(db) if invalid_case == "owner" else user
+    if invalid_case == "owner":
+        reversal_collection = get_or_create_user_account(
+            db, reversal_user.id, "collection_asset"
+        )
+        reversal_unallocated = get_or_create_user_account(
+            db, reversal_user.id, "unallocated_liability"
+        )
+    else:
+        reversal_collection = collection
+        reversal_unallocated = unallocated
+
+    reversal = create_ledger_transaction(
+        db,
+        reversal_user.id,
+        "not_a_reversal" if invalid_case == "type" else "reversal",
+    )
+    reversal.reversal_of_id = original.id
+    amount = 99999 if invalid_case == "entries" else 100000
+    add_ledger_entry(db, reversal.id, reversal_collection.id, "credit", amount)
+    add_ledger_entry(db, reversal.id, reversal_unallocated.id, "debit", amount)
+    post_ledger_transaction(db, reversal.id)
+
+    original.status = "reversed"
+    with pytest.raises(IntegrityError, match="valid reversal journal"):
+        db.flush()
+
+
+def test_reversal_constraint_prevents_duplicate_reversal_records(db):
+    user = create_user(db)
+    collection = get_or_create_user_account(db, user.id, "collection_asset")
+    unallocated = get_or_create_user_account(db, user.id, "unallocated_liability")
+    original = _posted_salary_journal(db, user, collection, unallocated)
+    reverse_ledger_transaction(db, original.id)
+    db.commit()
+
+    duplicate = create_ledger_transaction(db, user.id, "reversal")
+    duplicate.reversal_of_id = original.id
+    with pytest.raises(IntegrityError):
+        db.flush()
+
+
+def test_reversal_journal_comparison_preserves_duplicate_entry_counts(db):
+    user = create_user(db)
+    collection = get_or_create_user_account(db, user.id, "collection_asset")
+    unallocated = get_or_create_user_account(db, user.id, "unallocated_liability")
+    original = create_ledger_transaction(db, user.id, "salary_received")
+    add_ledger_entry(db, original.id, collection.id, "debit", 50000)
+    add_ledger_entry(db, original.id, collection.id, "debit", 50000)
+    add_ledger_entry(db, original.id, unallocated.id, "credit", 100000)
+    post_ledger_transaction(db, original.id)
+
+    reversal = reverse_ledger_transaction(db, original.id)
+    db.commit()
+
+    assert reversal.status == "posted"
+    assert reversal.reversal_of_id == original.id

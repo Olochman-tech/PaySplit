@@ -172,14 +172,118 @@ def test_user_registration_and_login(
         assert user.first_name == "Samuel"
 
 
+def test_registration_sends_hashed_single_use_verification_email(auth_test_environment):
+    import hashlib
+
+    from app.models.email_action_token import EmailActionToken
+
+    client, SessionLocal = auth_test_environment
+    email = f"verify-{uuid.uuid4().hex}@example.com"
+    password = "SecurePass123"
+    response = client.post(
+        "/api/v1/auth/register",
+        json={
+            "first_name": "Verify",
+            "last_name": "Tester",
+            "email": email,
+            "password": password,
+            "confirm_password": password,
+        },
+    )
+
+    assert response.status_code == 201
+    assert response.json()["is_email_verified"] is False
+    assert "token" not in response.json()
+    outbox = client.app.state.test_email_outbox
+    assert len(outbox) == 1
+    assert outbox[0]["recipient"] == email
+    assert outbox[0]["subject"] == "Verify your PaySplit email"
+
+    raw_token = latest_email_token(client)
+    assert raw_token not in response.text
+    assert client.post(
+        "/api/v1/auth/login",
+        json={"email": email, "password": password},
+    ).status_code == 403
+    with SessionLocal() as db:
+        user = db.query(User).filter_by(email=email).one()
+        token = db.query(EmailActionToken).filter_by(user_id=user.id).one()
+        assert token.token_hash == hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+        assert token.consumed_at is None
+        assert user.is_email_verified is False
+
+    verified = client.post(
+        "/api/v1/auth/email-verification/confirm",
+        json={"token": raw_token},
+    )
+    assert verified.status_code == 200
+    assert client.post(
+        "/api/v1/auth/login",
+        json={"email": email, "password": password},
+    ).status_code == 200
+    with SessionLocal() as db:
+        user = db.query(User).filter_by(email=email).one()
+        token = db.query(EmailActionToken).filter_by(user_id=user.id).one()
+        assert user.is_email_verified is True
+        assert token.consumed_at is not None
+
+    repeated = client.post(
+        "/api/v1/auth/email-verification/confirm",
+        json={"token": raw_token},
+    )
+    assert repeated.status_code == 400
+
+
+def test_email_verification_request_is_generic_and_sends_a_token_for_existing_user(
+    auth_test_environment,
+):
+    client, _ = auth_test_environment
+    email = f"resend-{uuid.uuid4().hex}@example.com"
+    password = "SecurePass123"
+    registration = client.post(
+        "/api/v1/auth/register",
+        json={
+            "first_name": "Resend",
+            "last_name": "Tester",
+            "email": email,
+            "password": password,
+            "confirm_password": password,
+        },
+    )
+    assert registration.status_code == 201
+
+    known = client.post(
+        "/api/v1/auth/email-verification/request",
+        json={"email": email},
+    )
+    unknown = client.post(
+        "/api/v1/auth/email-verification/request",
+        json={"email": f"missing-{uuid.uuid4().hex}@example.com"},
+    )
+
+    assert known.status_code == unknown.status_code == 202
+    assert known.json() == unknown.json()
+    assert len(client.app.state.test_email_outbox) == 2
+    assert client.post(
+        "/api/v1/auth/email-verification/confirm",
+        json={"token": latest_email_token(client)},
+    ).status_code == 200
+
+
 def test_password_reset_is_generic_and_one_time(auth_test_environment):
     client, _ = auth_test_environment
     email = f"reset-{uuid.uuid4().hex}@example.com"
     password = "SecurePass123"
-    registration = client.post("/api/v1/auth/register", json={
-        "first_name": "Reset", "last_name": "Tester", "email": email,
-        "password": password, "confirm_password": password,
-    })
+    registration = client.post(
+        "/api/v1/auth/register",
+        json={
+            "first_name": "Reset",
+            "last_name": "Tester",
+            "email": email,
+            "password": password,
+            "confirm_password": password,
+        },
+    )
     assert registration.status_code == 201
     verify_latest_registered_email(client)
 
@@ -191,19 +295,97 @@ def test_password_reset_is_generic_and_one_time(auth_test_environment):
     assert known.status_code == unknown.status_code == 202
     assert known.json() == unknown.json()
     token = latest_email_token(client)
-    reset = client.post("/api/v1/auth/password-reset/confirm", json={
-        "token": token, "new_password": "ChangedPass456",
+    reset_payload = {
+        "token": token,
+        "new_password": "ChangedPass456",
         "confirm_password": "ChangedPass456",
-    })
+    }
+    reset = client.post("/api/v1/auth/password-reset/confirm", json=reset_payload)
+    repeated = client.post("/api/v1/auth/password-reset/confirm", json=reset_payload)
+
     assert reset.status_code == 200
-    repeated = client.post("/api/v1/auth/password-reset/confirm", json={
-        "token": token, "new_password": "ChangedPass456",
-        "confirm_password": "ChangedPass456",
-    })
     assert repeated.status_code == 400
-    assert client.post("/api/v1/auth/login", json={
-        "email": email, "password": password,
-    }).status_code == 401
-    assert client.post("/api/v1/auth/login", json={
-        "email": email, "password": "ChangedPass456",
-    }).status_code == 200
+    assert client.post(
+        "/api/v1/auth/login",
+        json={"email": email, "password": password},
+    ).status_code == 401
+    assert client.post(
+        "/api/v1/auth/login",
+        json={"email": email, "password": "ChangedPass456"},
+    ).status_code == 200
+
+
+def test_password_change_validates_current_password_and_updates_password(
+    auth_test_environment,
+):
+    client, _ = auth_test_environment
+    email = f"change-{uuid.uuid4().hex}@example.com"
+    password = "SecurePass123"
+    registration = client.post(
+        "/api/v1/auth/register",
+        json={
+            "first_name": "Change",
+            "last_name": "Tester",
+            "email": email,
+            "password": password,
+            "confirm_password": password,
+        },
+    )
+    assert registration.status_code == 201
+    verify_latest_registered_email(client)
+    login = client.post(
+        "/api/v1/auth/login",
+        json={"email": email, "password": password},
+    )
+    assert login.status_code == 200
+    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+    mismatch = client.post(
+        "/api/v1/auth/password/change",
+        headers=headers,
+        json={
+            "current_password": password,
+            "new_password": "ChangedPass456",
+            "confirm_password": "DifferentPass789",
+        },
+    )
+    same_password = client.post(
+        "/api/v1/auth/password/change",
+        headers=headers,
+        json={
+            "current_password": password,
+            "new_password": password,
+            "confirm_password": password,
+        },
+    )
+    wrong_current_password = client.post(
+        "/api/v1/auth/password/change",
+        headers=headers,
+        json={
+            "current_password": "WrongPass456",
+            "new_password": "ChangedPass456",
+            "confirm_password": "ChangedPass456",
+        },
+    )
+    changed = client.post(
+        "/api/v1/auth/password/change",
+        headers=headers,
+        json={
+            "current_password": password,
+            "new_password": "ChangedPass456",
+            "confirm_password": "ChangedPass456",
+        },
+    )
+
+    assert mismatch.status_code == 422
+    assert same_password.status_code == 422
+    assert wrong_current_password.status_code == 400
+    assert changed.status_code == 200
+    assert client.post(
+        "/api/v1/auth/login",
+        json={"email": email, "password": password},
+    ).status_code == 401
+    assert client.post(
+        "/api/v1/auth/login",
+        json={"email": email, "password": "ChangedPass456"},
+    ).status_code == 200

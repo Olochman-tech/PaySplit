@@ -6,6 +6,10 @@ import re
 
 import httpx
 from dotenv import load_dotenv
+from app.core.paystack_config import (
+    PaystackConfigurationError,
+    get_paystack_secret_key,
+)
 
 
 load_dotenv()
@@ -26,12 +30,10 @@ class PaystackTransferUncertain(PaystackAPIError):
 
 
 def get_paystack_headers() -> dict:
-    secret_key = os.getenv("PAYSTACK_SECRET_KEY")
-
-    if not secret_key:
-        raise PaystackAPIError(
-            "Paystack secret key is not configured."
-        )
+    try:
+        secret_key = get_paystack_secret_key()
+    except PaystackConfigurationError as error:
+        raise PaystackAPIError(str(error)) from error
 
     return {
         "Authorization": f"Bearer {secret_key}",
@@ -262,7 +264,7 @@ def initiate_transfer(
         response.raise_for_status()
         result = response.json()
     except httpx.HTTPStatusError as error:
-        if error.response.status_code in {400, 401, 403, 404, 422}:
+        if error.response.status_code in {400, 422}:
             raise PaystackTransferRejected("Paystack rejected the transfer request.") from error
         raise PaystackTransferUncertain("Paystack transfer outcome is uncertain.") from error
     except httpx.RequestError as error:

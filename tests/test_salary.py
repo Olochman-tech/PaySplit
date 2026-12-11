@@ -25,6 +25,7 @@ from app.models.salary_recovery_audit import SalaryReceiptRecoveryAudit
 from app.models.split_rule import SplitRule
 from app.models.wallet import Wallet
 from app.core.security import create_access_token
+from app.providers.paystack import PaystackAPIError
 from tests.helpers import verify_latest_registered_email
 
 
@@ -848,3 +849,303 @@ def post_salary_webhook(client, secret, reference, transaction_id):
         content=body,
         headers={"x-paystack-signature": signature, "content-type": "application/json"},
     )
+
+
+def create_reconciliation_case(SessionLocal, *, receipt_status="pending", transaction_id=None):
+    with SessionLocal() as db:
+        owner = User(
+            first_name="Reconcile", last_name="Owner",
+            email=f"reconcile-owner-{uuid.uuid4().hex}@example.com",
+            password_hash="test-password-hash",
+        )
+        admin = User(
+            first_name="Reconcile", last_name="Admin",
+            email=f"reconcile-admin-{uuid.uuid4().hex}@example.com",
+            password_hash="test-password-hash", role="admin",
+        )
+        db.add_all([owner, admin])
+        db.flush()
+        receipt = SalaryReceipt(
+            user_id=owner.id,
+            provider="paystack",
+            provider_reference=f"PAY-RECON-{uuid.uuid4().hex}",
+            provider_transaction_id=transaction_id,
+            amount_kobo=120000,
+            currency="NGN",
+            status=receipt_status,
+        )
+        db.add(receipt)
+        db.commit()
+        return (
+            receipt.id,
+            receipt.provider_reference,
+            create_access_token(admin.id),
+            create_access_token(owner.id),
+            admin.id,
+        )
+
+
+def test_admin_reconciles_successful_paystack_receipt_once(
+    salary_test_environment, monkeypatch,
+):
+    client, SessionLocal = salary_test_environment
+    receipt_id, reference, admin_token, _, admin_id = create_reconciliation_case(SessionLocal)
+    calls = []
+    monkeypatch.setattr("app.api.salary.verify_transaction", lambda ref: (
+        calls.append(ref) or {
+            "status": "success", "reference": ref, "amount": 120000,
+            "currency": "NGN", "id": 8123,
+        }
+    ))
+
+    endpoint = f"/api/v1/salary/admin/receipts/{receipt_id}/reconcile"
+    headers = {"Authorization": f"Bearer {admin_token}"}
+    response = client.post(endpoint, headers=headers)
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "success"
+    assert calls == [reference]
+    with SessionLocal() as db:
+        receipt = db.get(SalaryReceipt, receipt_id)
+        assert receipt.status == "received"
+        assert receipt.provider_transaction_id == "8123"
+        assert receipt.provider_verified_at is not None
+        assert db.query(LedgerTransaction).filter_by(
+            idempotency_key=f"salary-receipt:{receipt_id}"
+        ).count() == 1
+        assert db.query(LedgerEntry).count() == 2
+        assert db.query(SalaryAllocationExecution).filter_by(
+            salary_receipt_id=receipt_id
+        ).count() == 1
+        audit = db.query(SalaryReceiptRecoveryAudit).one()
+        assert audit.admin_user_id == admin_id
+        assert audit.status == "succeeded"
+        assert db.query(WebhookEvent).filter_by(
+            provider="paystack", event_id=reference, status="processed"
+        ).count() == 1
+
+
+@pytest.mark.parametrize("provider_status", ["failed", "abandoned"])
+def test_admin_reconciliation_records_only_verified_terminal_failure(
+    salary_test_environment, monkeypatch, provider_status,
+):
+    client, SessionLocal = salary_test_environment
+    receipt_id, reference, admin_token, owner_token, admin_id = create_reconciliation_case(SessionLocal)
+    monkeypatch.setattr("app.api.salary.verify_transaction", lambda ref: {
+        "status": provider_status, "reference": ref, "amount": 120000,
+        "currency": "NGN", "id": 8124,
+    })
+
+    headers = {"Authorization": f"Bearer {admin_token}"}
+    response = client.post(
+        f"/api/v1/salary/admin/receipts/{receipt_id}/reconcile", headers=headers
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "failed"
+    with SessionLocal() as db:
+        assert db.get(SalaryReceipt, receipt_id).status == "failed"
+        assert db.query(LedgerTransaction).count() == 0
+        assert db.query(LedgerEntry).count() == 0
+        audit = db.query(SalaryReceiptRecoveryAudit).one()
+        assert audit.admin_user_id == admin_id
+        assert audit.status == "failed"
+        assert audit.failure_code == "verified_terminal_payment_failure"
+    assert client.get(
+        "/api/v1/salary/receipts?status=failed",
+        headers={"Authorization": f"Bearer {owner_token}"},
+    ).json()["total"] == 1
+
+
+@pytest.mark.parametrize("provider_status", ["pending", "processing"])
+def test_admin_reconciliation_keeps_nonterminal_payment_pending(
+    salary_test_environment, monkeypatch, provider_status,
+):
+    client, SessionLocal = salary_test_environment
+    receipt_id, reference, admin_token, _, _ = create_reconciliation_case(SessionLocal)
+    monkeypatch.setattr("app.api.salary.verify_transaction", lambda ref: {
+        "status": provider_status, "reference": ref, "amount": 120000,
+        "currency": "NGN", "id": 8125,
+    })
+
+    response = client.post(
+        f"/api/v1/salary/admin/receipts/{receipt_id}/reconcile",
+        headers={"Authorization": f"Bearer {admin_token}"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "pending"
+    with SessionLocal() as db:
+        assert db.get(SalaryReceipt, receipt_id).status == "pending"
+        assert db.get(SalaryReceipt, receipt_id).provider_transaction_id is None
+        assert db.query(LedgerTransaction).count() == 0
+        audit = db.query(SalaryReceiptRecoveryAudit).one()
+        assert audit.status == "failed"
+        assert audit.failure_code == "provider_pending"
+
+
+def test_admin_reconciliation_timeout_is_retryable_and_does_not_fail_receipt(
+    salary_test_environment, monkeypatch,
+):
+    client, SessionLocal = salary_test_environment
+    receipt_id, _, admin_token, _, _ = create_reconciliation_case(SessionLocal)
+
+    def provider_timeout(_reference):
+        raise PaystackAPIError("simulated timeout")
+
+    monkeypatch.setattr("app.api.salary.verify_transaction", provider_timeout)
+    response = client.post(
+        f"/api/v1/salary/admin/receipts/{receipt_id}/reconcile",
+        headers={"Authorization": f"Bearer {admin_token}"},
+    )
+
+    assert response.status_code == 503
+    assert "retry" in response.json()["detail"].lower()
+    with SessionLocal() as db:
+        assert db.get(SalaryReceipt, receipt_id).status == "pending"
+        assert db.query(LedgerTransaction).count() == 0
+        assert db.query(SalaryReceiptRecoveryAudit).one().failure_code == "provider_unavailable"
+
+
+@pytest.mark.parametrize("verified", [
+    None,
+    {"status": "success", "reference": "PAY-INCOMPLETE", "amount": 120000, "currency": "NGN"},
+    {"status": "settling", "reference": "PAY-UNCERTAIN", "amount": 120000,
+     "currency": "NGN", "id": "uncertain-transaction"},
+])
+def test_malformed_or_unrecognized_provider_outcome_remains_retryable(
+    salary_test_environment, monkeypatch, verified,
+):
+    client, SessionLocal = salary_test_environment
+    receipt_id, reference, admin_token, _, _ = create_reconciliation_case(SessionLocal)
+    result = dict(verified) if isinstance(verified, dict) else verified
+    if result is not None:
+        result["reference"] = reference
+    monkeypatch.setattr("app.api.salary.verify_transaction", lambda _ref: result)
+
+    response = client.post(
+        f"/api/v1/salary/admin/receipts/{receipt_id}/reconcile",
+        headers={"Authorization": f"Bearer {admin_token}"},
+    )
+
+    assert response.status_code == 503
+    assert "retry" in response.json()["detail"].lower()
+    with SessionLocal() as db:
+        assert db.get(SalaryReceipt, receipt_id).status == "pending"
+        assert db.query(LedgerTransaction).count() == 0
+        assert db.query(LedgerEntry).count() == 0
+
+
+@pytest.mark.parametrize("field,value", [
+    ("reference", "PAY-WRONG-REFERENCE"),
+    ("amount", 119999),
+    ("currency", "USD"),
+    ("id", "different-transaction"),
+])
+def test_admin_reconciliation_rejects_mismatched_verification(
+    salary_test_environment, monkeypatch, field, value,
+):
+    client, SessionLocal = salary_test_environment
+    prior_id = "stored-transaction" if field == "id" else None
+    receipt_id, reference, admin_token, _, _ = create_reconciliation_case(
+        SessionLocal, transaction_id=prior_id
+    )
+    verified = {
+        "status": "success", "reference": reference, "amount": 120000,
+        "currency": "NGN", "id": prior_id or "verified-transaction",
+    }
+    verified[field] = value
+    monkeypatch.setattr("app.api.salary.verify_transaction", lambda _ref: verified)
+
+    response = client.post(
+        f"/api/v1/salary/admin/receipts/{receipt_id}/reconcile",
+        headers={"Authorization": f"Bearer {admin_token}"},
+    )
+
+    assert response.status_code == 409
+    with SessionLocal() as db:
+        assert db.get(SalaryReceipt, receipt_id).status == "pending"
+        assert db.query(LedgerTransaction).count() == 0
+        assert db.query(LedgerEntry).count() == 0
+        assert db.query(SalaryReceiptRecoveryAudit).one().failure_code == "verification_mismatch"
+
+
+def test_admin_reconciliation_repeated_success_does_not_reverify_or_duplicate(
+    salary_test_environment, monkeypatch,
+):
+    client, SessionLocal = salary_test_environment
+    receipt_id, reference, admin_token, _, _ = create_reconciliation_case(SessionLocal)
+    calls = []
+    monkeypatch.setattr("app.api.salary.verify_transaction", lambda ref: (
+        calls.append(ref) or {
+            "status": "success", "reference": ref, "amount": 120000,
+            "currency": "NGN", "id": 8126,
+        }
+    ))
+    headers = {"Authorization": f"Bearer {admin_token}"}
+    endpoint = f"/api/v1/salary/admin/receipts/{receipt_id}/reconcile"
+
+    first = client.post(endpoint, headers=headers)
+    second = client.post(endpoint, headers=headers)
+
+    assert first.status_code == second.status_code == 200
+    assert first.json()["status"] == "success"
+    assert second.json()["status"] == "duplicate"
+    assert calls == [reference]
+    with SessionLocal() as db:
+        assert db.query(LedgerTransaction).filter_by(
+            idempotency_key=f"salary-receipt:{receipt_id}"
+        ).count() == 1
+        assert db.query(SalaryAllocationExecution).filter_by(
+            salary_receipt_id=receipt_id
+        ).count() == 1
+        assert sorted(audit.status for audit in db.query(SalaryReceiptRecoveryAudit).all()) == [
+            "duplicate", "succeeded"
+        ]
+
+
+def test_non_admin_cannot_reconcile_salary_receipt(salary_test_environment, monkeypatch):
+    client, SessionLocal = salary_test_environment
+    receipt_id, _, _, owner_token, _ = create_reconciliation_case(SessionLocal)
+    monkeypatch.setattr(
+        "app.api.salary.verify_transaction",
+        lambda _ref: pytest.fail("Non-admin request must not query Paystack."),
+    )
+
+    response = client.post(
+        f"/api/v1/salary/admin/receipts/{receipt_id}/reconcile",
+        headers={"Authorization": f"Bearer {owner_token}"},
+    )
+
+    assert response.status_code == 403
+    with SessionLocal() as db:
+        assert db.get(SalaryReceipt, receipt_id).status == "pending"
+        assert db.query(SalaryReceiptRecoveryAudit).count() == 0
+
+
+def test_initialization_failed_receipt_is_reconciled_only_by_existing_reference(
+    salary_test_environment, monkeypatch,
+):
+    client, SessionLocal = salary_test_environment
+    receipt_id, reference, admin_token, _, _ = create_reconciliation_case(
+        SessionLocal, receipt_status="initialization_failed"
+    )
+    calls = []
+    monkeypatch.setattr("app.api.salary.verify_transaction", lambda ref: (
+        calls.append(ref) or {
+            "status": "pending", "reference": ref, "amount": 120000,
+            "currency": "NGN", "id": 8127,
+        }
+    ))
+
+    response = client.post(
+        f"/api/v1/salary/admin/receipts/{receipt_id}/reconcile",
+        headers={"Authorization": f"Bearer {admin_token}"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "pending"
+    assert calls == [reference]
+    with SessionLocal() as db:
+        assert db.get(SalaryReceipt, receipt_id).status == "pending"
+        assert db.query(LedgerTransaction).count() == 0

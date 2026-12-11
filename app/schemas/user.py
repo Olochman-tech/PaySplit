@@ -1,4 +1,6 @@
+
 import uuid
+
 from datetime import datetime
 
 from pydantic import (
@@ -21,12 +23,17 @@ class UserCreate(BaseModel):
     def check_passwords_match(self):
         if self.password != self.confirm_password:
             raise ValueError("Passwords do not match.")
+
         return self
 
 
 class UserLogin(BaseModel):
     email: EmailStr
     password: str = Field(min_length=8, max_length=128)
+
+
+class EmailTokenConfirm(BaseModel):
+    token: str = Field(min_length=32, max_length=256)
 
 
 class TokenResponse(BaseModel):
@@ -55,10 +62,6 @@ class UserProfileUpdate(BaseModel):
 
 class EmailRequest(BaseModel):
     email: EmailStr
-
-
-class EmailTokenConfirm(BaseModel):
-    token: str = Field(min_length=32, max_length=256)
 
 
 class PasswordResetConfirm(EmailTokenConfirm):

@@ -1,5 +1,6 @@
 from fastapi import FastAPI
 
+from app.api.admin import router as admin_router
 from app.api.auth import router as auth_router
 from app.api.kyc import router as kyc_router
 from app.api.bytid_webhook import router as bytid_webhook_router
@@ -8,7 +9,6 @@ from app.api.beneficiaries import router as beneficiaries_router
 from app.api.split_rules import router as split_rules_router
 from app.api.salary import router as salary_router
 from app.api.paystack_webhook import router as paystack_webhook_router
-from app.api.admin import router as admin_router
 
 
 app = FastAPI(
@@ -19,6 +19,7 @@ app = FastAPI(
 
 
 app.include_router(auth_router)
+app.include_router(admin_router)
 app.include_router(kyc_router)
 app.include_router(bytid_webhook_router)
 app.include_router(wallets_router)
@@ -26,7 +27,6 @@ app.include_router(beneficiaries_router)
 app.include_router(split_rules_router)
 app.include_router(salary_router)
 app.include_router(paystack_webhook_router)
-app.include_router(admin_router)
 
 
 @app.get("/")

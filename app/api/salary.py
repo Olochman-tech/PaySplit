@@ -18,12 +18,17 @@ from app.models.salary_receipt import SalaryReceipt
 from app.models.salary_recovery_audit import SalaryReceiptRecoveryAudit
 from app.models.webhook_event import WebhookEvent
 from app.models.user import User
-from app.providers.paystack import PaystackAPIError, initialize_transaction
+from app.providers.paystack import (
+    PaystackAPIError,
+    initialize_transaction,
+    verify_transaction,
+)
 from app.schemas.salary import SalaryPaymentCreate, SalaryPaymentResponse
 from app.services.salary_processing import (
     InvalidSalaryAllocationRule,
     InvalidVerifiedSalaryPayment,
     process_confirmed_salary,
+    record_verified_paystack_payment,
 )
 from app.services.allocation_fulfillment import dispatch_receipt_transfers
 
@@ -227,6 +232,212 @@ def reprocess_confirmed_salary_receipt(
     return {"status": "success", "message": "Verified salary receipt was processed."}
 
 
+@router.post("/admin/receipts/{receipt_id}/reconcile")
+def reconcile_salary_receipt(
+    receipt_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Check the existing Paystack reference without initializing a payment."""
+    if current_user.role != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Administrator access is required.",
+        )
+
+    receipt = db.scalar(select(SalaryReceipt).where(SalaryReceipt.id == receipt_id))
+    if receipt is None:
+        raise HTTPException(status_code=404, detail="Salary receipt not found.")
+
+    audit = SalaryReceiptRecoveryAudit(
+        salary_receipt_id=receipt.id,
+        admin_user_id=current_user.id,
+        status="started",
+    )
+    db.add(audit)
+    db.commit()
+    audit_id = audit.id
+
+    receipt = db.scalar(
+        select(SalaryReceipt)
+        .where(SalaryReceipt.id == receipt_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if receipt is None:
+        _complete_recovery_audit(db, audit_id, "failed", "receipt_missing")
+        raise HTTPException(status_code=404, detail="Salary receipt not found.")
+    if receipt.status == "received":
+        _complete_recovery_audit(db, audit_id, "duplicate")
+        return {"status": "duplicate"}
+    if receipt.provider != "paystack" or receipt.status not in {
+        "pending", "initialization_failed"
+    }:
+        _complete_recovery_audit(db, audit_id, "failed", "receipt_not_reconcilable")
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Only unresolved Paystack salary receipts can be reconciled.",
+        )
+
+    reference = receipt.provider_reference
+    try:
+        verified = verify_transaction(reference)
+    except Exception as error:
+        db.rollback()
+        _complete_recovery_audit(db, audit_id, "failed", "provider_unavailable")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Paystack status is unavailable; retry reconciliation later.",
+        ) from error
+
+    if not isinstance(verified, dict):
+        _complete_recovery_audit(db, audit_id, "failed", "malformed_provider_response")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Paystack returned an incomplete status; retry reconciliation later.",
+        )
+
+    transaction_id_value = verified.get("id")
+    transaction_id = (
+        str(transaction_id_value)
+        if transaction_id_value is not None and not isinstance(transaction_id_value, bool)
+        else None
+    )
+    if not transaction_id or not transaction_id.strip():
+        _complete_recovery_audit(db, audit_id, "failed", "malformed_provider_response")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Paystack returned an incomplete status; retry reconciliation later.",
+        )
+    if (
+        verified.get("reference") != reference
+        or verified.get("amount") != receipt.amount_kobo
+        or receipt.currency != "NGN"
+        or verified.get("currency") != receipt.currency
+        or (
+            receipt.provider_transaction_id is not None
+            and receipt.provider_transaction_id != transaction_id
+        )
+    ):
+        _complete_recovery_audit(db, audit_id, "failed", "verification_mismatch")
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Paystack verification did not match the salary receipt.",
+        )
+
+    provider_status = verified.get("status")
+    if not isinstance(provider_status, str):
+        _complete_recovery_audit(db, audit_id, "failed", "malformed_provider_response")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Paystack returned an incomplete status; retry reconciliation later.",
+        )
+    provider_status = provider_status.lower()
+
+    if provider_status in {"pending", "processing", "ongoing"}:
+        receipt.status = "pending"
+        _complete_recovery_audit(db, audit_id, "failed", "provider_pending")
+        return {"status": "pending", "message": "Payment is not yet complete."}
+
+    if provider_status in {"failed", "abandoned"}:
+        # A previous successful verification must never be overwritten by a
+        # conflicting later response.
+        if receipt.provider_verified_at is not None:
+            _complete_recovery_audit(db, audit_id, "failed", "conflicting_verification")
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Paystack status conflicts with previously verified payment evidence.",
+            )
+        receipt.status = "failed"
+        audit = db.get(SalaryReceiptRecoveryAudit, audit_id)
+        audit.status = "failed"
+        audit.failure_code = "verified_terminal_payment_failure"
+        audit.completed_at = datetime.now(timezone.utc)
+        db.commit()
+        return {"status": "failed", "message": "Paystack verified a terminal payment failure."}
+
+    if provider_status != "success":
+        _complete_recovery_audit(db, audit_id, "failed", "provider_outcome_uncertain")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Paystack returned an unresolved status; retry reconciliation later.",
+        )
+
+    try:
+        was_verified = record_verified_paystack_payment(db, receipt.id, verified)
+        if not was_verified:
+            db.rollback()
+            _complete_recovery_audit(db, audit_id, "duplicate")
+            return {"status": "duplicate"}
+
+        was_processed = process_confirmed_salary(db, receipt.id, verified)
+        if not was_processed:
+            db.rollback()
+            _complete_recovery_audit(db, audit_id, "duplicate")
+            return {"status": "duplicate"}
+
+        event = db.scalar(
+            select(WebhookEvent).where(
+                WebhookEvent.provider == "paystack",
+                WebhookEvent.event_id == reference,
+            )
+        )
+        if event is None:
+            event = WebhookEvent(
+                provider="paystack",
+                event_id=reference,
+                event_type="charge.success",
+            )
+            db.add(event)
+        event.status = "processed"
+        event.processed_at = datetime.now(timezone.utc)
+        audit = db.get(SalaryReceiptRecoveryAudit, audit_id)
+        audit.status = "succeeded"
+        audit.completed_at = datetime.now(timezone.utc)
+        db.commit()
+    except (InvalidSalaryAllocationRule, InvalidVerifiedSalaryPayment) as error:
+        db.rollback()
+        _complete_recovery_audit(db, audit_id, "failed", "invalid_reconciliation_state")
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Verified payment could not be processed; review the receipt and allocation rules.",
+        ) from error
+    except IntegrityError:
+        db.rollback()
+        completed = db.scalar(
+            select(SalaryReceipt).where(
+                SalaryReceipt.id == receipt_id,
+                SalaryReceipt.status == "received",
+            )
+        )
+        if completed is not None:
+            _complete_recovery_audit(db, audit_id, "duplicate")
+            return {"status": "duplicate"}
+        _complete_recovery_audit(db, audit_id, "failed", "database_conflict")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Reconciliation could not be recorded; retry safely.",
+        )
+    except Exception as error:
+        db.rollback()
+        completed = db.scalar(
+            select(SalaryReceipt).where(
+                SalaryReceipt.id == receipt_id,
+                SalaryReceipt.status == "received",
+            )
+        )
+        if completed is not None:
+            _complete_recovery_audit(db, audit_id, "duplicate")
+            return {"status": "duplicate"}
+        _complete_recovery_audit(db, audit_id, "failed", "processing_error")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Reconciliation failed; retry safely.",
+        ) from error
+
+    return {"status": "success", "message": "Verified salary receipt was processed."}
+
+
 def _complete_recovery_audit(
     db: Session,
     audit_id: uuid.UUID,
@@ -269,7 +480,7 @@ def _recovery_result_after_rollback(
 
 @router.get("/receipts", response_model=Page[SalaryReceiptItem])
 def list_my_salary_receipts(
-    status_filter: Literal["pending", "received", "initialization_failed"] | None = Query(
+    status_filter: Literal["pending", "received", "initialization_failed", "failed"] | None = Query(
         default=None, alias="status"
     ),
     start_at: datetime | None = None,

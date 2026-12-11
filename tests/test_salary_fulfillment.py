@@ -27,7 +27,11 @@ from app.models.salary_receipt import SalaryReceipt
 from app.models.split_rule import SplitRule
 from app.models.user import User
 from app.models.wallet import Wallet
-from app.providers.paystack import PaystackAPIError, PaystackTransferRejected
+from app.providers.paystack import (
+    PaystackAPIError,
+    PaystackTransferRejected,
+    PaystackTransferUncertain,
+)
 from app.providers import paystack as paystack_provider
 from app.services import allocation_fulfillment as fulfilment
 from app.services.allocation_fulfillment import (
@@ -406,8 +410,11 @@ def test_provider_rejection_remains_uncertain_until_verified_terminal_failure(fu
         assert reserve.status == "reversed"
 
 
-@pytest.mark.parametrize("status_code", [408, 409, 429, 500, 503])
-def test_ambiguous_paystack_http_responses_are_uncertain(monkeypatch, status_code):
+@pytest.mark.parametrize(
+    "status_code",
+    [401, 403, 404, 408, 409, 429, 500, 501, 502, 503, 504],
+)
+def test_uncertain_paystack_http_responses_are_uncertain(monkeypatch, status_code):
     monkeypatch.setattr(paystack_provider, "get_paystack_headers", lambda: {})
     response = httpx.Response(status_code, request=httpx.Request("POST", "https://sandbox.invalid"))
     monkeypatch.setattr(paystack_provider.httpx, "post", lambda *a, **kw: response)
@@ -415,12 +422,26 @@ def test_ambiguous_paystack_http_responses_are_uncertain(monkeypatch, status_cod
         paystack_provider.initiate_transfer(100, "RCP_test", "ps-" + "a" * 32)
 
 
-@pytest.mark.parametrize("status_code", [400, 401, 403, 404, 422])
+@pytest.mark.parametrize("status_code", [400, 422])
 def test_definitive_paystack_http_rejections_are_classified(monkeypatch, status_code):
     monkeypatch.setattr(paystack_provider, "get_paystack_headers", lambda: {})
     response = httpx.Response(status_code, request=httpx.Request("POST", "https://sandbox.invalid"))
     monkeypatch.setattr(paystack_provider.httpx, "post", lambda *a, **kw: response)
     with pytest.raises(PaystackTransferRejected):
+        paystack_provider.initiate_transfer(100, "RCP_test", "ps-" + "a" * 32)
+
+
+def test_paystack_transfer_network_error_is_uncertain(monkeypatch):
+    monkeypatch.setattr(paystack_provider, "get_paystack_headers", lambda: {})
+
+    def raise_network_error(*args, **kwargs):
+        raise httpx.RequestError(
+            "network timeout",
+            request=httpx.Request("POST", "https://sandbox.invalid"),
+        )
+
+    monkeypatch.setattr(paystack_provider.httpx, "post", raise_network_error)
+    with pytest.raises(PaystackTransferUncertain):
         paystack_provider.initiate_transfer(100, "RCP_test", "ps-" + "a" * 32)
 
 
@@ -595,6 +616,68 @@ def test_timeout_becomes_uncertain_and_is_never_resubmitted(fulfillment_db, monk
     assert len(verifications) == 1
 
 
+@pytest.mark.parametrize("status_code", [401, 403, 404])
+def test_uncertain_http_status_keeps_reserve_and_verifies_existing_reference(
+    fulfillment_db,
+    monkeypatch,
+    status_code,
+):
+    SessionLocal, _ = fulfillment_db
+    case = make_case(SessionLocal)
+    with SessionLocal() as db:
+        transfer = prepare_beneficiary_transfer(
+            db,
+            db.get(SalaryReceipt, case["receipt_id"]),
+            db.get(SalaryAllocationExecution, case["execution_id"]),
+            db.get(SalaryAllocation, case["allocation_id"]),
+            db.get(Beneficiary, case["beneficiary_id"]),
+        )
+        db.commit()
+        transfer_id = transfer.id
+        reference = transfer.reference
+
+    initiations = []
+    verifications = []
+
+    def rejected_by_provider(**kwargs):
+        initiations.append(kwargs)
+        raise PaystackTransferUncertain(
+            f"Paystack HTTP {status_code} was classified as uncertain."
+        )
+
+    monkeypatch.setattr(fulfilment, "initiate_transfer", rejected_by_provider)
+    with SessionLocal() as db:
+        assert dispatch_or_reconcile_transfer(db, transfer_id) == "uncertain"
+        transfer = db.get(BeneficiaryTransfer, transfer_id)
+        allocation = db.get(SalaryAllocation, case["allocation_id"])
+        reserve = db.scalar(
+            select(LedgerTransaction).where(
+                LedgerTransaction.idempotency_key
+                == f"salary-beneficiary-reserve:{allocation.id}"
+            )
+        )
+        assert transfer.status == "uncertain"
+        assert allocation.fulfillment_status == "uncertain"
+        assert reserve.status == "posted"
+
+    def verify_existing_reference(ref):
+        verifications.append(ref)
+        return {
+            "reference": ref,
+            "amount": 10_000,
+            "currency": "NGN",
+            "status": "pending",
+            "recipient": {"recipient_code": "RCP_test_recipient"},
+        }
+
+    monkeypatch.setattr(fulfilment, "verify_transfer", verify_existing_reference)
+    with SessionLocal() as db:
+        assert dispatch_or_reconcile_transfer(db, transfer_id) == "processing"
+
+    assert len(initiations) == 1
+    assert verifications == [reference]
+
+
 def test_otp_required_transfer_remains_uncertain_and_reserved(fulfillment_db, monkeypatch):
     SessionLocal, _ = fulfillment_db
     case = make_case(SessionLocal)
@@ -713,13 +796,15 @@ def test_transfer_webhook_signature_verification_and_duplicate_delivery(
         )
         db.commit()
         reference = transfer.reference
-    monkeypatch.setenv("PAYSTACK_SECRET_KEY", "sandbox-test-secret")
+    secret = "sk_test_sandbox-test-secret"
+    monkeypatch.setenv("PAYSTACK_MODE", "test")
+    monkeypatch.setenv("PAYSTACK_SECRET_KEY", secret)
     monkeypatch.setattr("app.api.paystack_webhook.verify_transfer", lambda _ref: {
         "reference": reference, "amount": 10_000, "currency": "NGN", "status": "success",
         "recipient": {"recipient_code": "RCP_test_recipient"}, "id": "verified-transfer-id",
     })
     body = json.dumps({"event": "transfer.success", "data": {"reference": reference}}).encode()
-    signature = hmac.new(b"sandbox-test-secret", body, hashlib.sha512).hexdigest()
+    signature = hmac.new(secret.encode(), body, hashlib.sha512).hexdigest()
     first = client.post("/api/v1/webhooks/paystack", content=body, headers={"x-paystack-signature": signature})
     second = client.post("/api/v1/webhooks/paystack", content=body, headers={"x-paystack-signature": signature})
     assert first.status_code == 200

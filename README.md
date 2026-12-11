@@ -29,6 +29,7 @@ Required application variables:
 - `DATABASE_URL` — PostgreSQL connection URL in deployment; tests override it with SQLite.
 - `SECRET_KEY` — long random signing key for JWTs.
 - `PAYSTACK_SECRET_KEY` — Paystack test-mode secret key for sandbox use.
+- `PAYSTACK_MODE` — set to `test` for the Talent Nation assessment or `live` for production. The mode validates the key prefix; when unset, legacy key handling is preserved.
 - `BYTID_API_KEY` — Bytid API credential.
 - `BYTID_WEBHOOK_SECRET` — Bytid webhook signature secret.
 - `SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM_EMAIL` — SMTP relay settings.
