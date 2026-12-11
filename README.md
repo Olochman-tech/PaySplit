@@ -114,7 +114,7 @@ Tests use isolated SQLite schemas and mocked email/provider calls. They do not v
 4. Start the service with `uvicorn app.main:app --host 0.0.0.0 --port <platform-port>` behind HTTPS and a managed process supervisor.
 5. Confirm `/health`, email delivery, database connectivity, and sandbox-only provider behavior before assessment demonstration.
 
-There is no built-in notification center, email queue/worker, or general API rate limiter. Email verification and reset messages are sent synchronously through SMTP; production deployments should account for SMTP latency and availability. PostgreSQL-specific locking and Alembic DDL remain unverified until rehearsed on disposable PostgreSQL.
+There is no built-in notification center, email queue/worker, or general API rate limiter. Email verification and reset messages are sent synchronously through SMTP; production deployments should account for SMTP latency and availability. PostgreSQL-specific locking behavior and real provider transactions have not been verified end to end. The Alembic migration chain was successfully rehearsed against a separate PostgreSQL rehearsal database; no production database migration was performed.
 
 ## Assessment deliverables
 
