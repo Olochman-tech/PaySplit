@@ -26,18 +26,18 @@ The project currently has no committed `.env.example`, Docker image, or deployme
 
 Required application variables:
 
-- `DATABASE_URL` — PostgreSQL connection URL in deployment; tests override it with SQLite.
-- `SECRET_KEY` — long random signing key for JWTs.
-- `PAYSTACK_SECRET_KEY` — Paystack test-mode secret key for sandbox use.
-- `PAYSTACK_MODE` — set to `test` for the Talent Nation assessment or `live` for production. The mode validates the key prefix; when unset, legacy key handling is preserved.
-- `BYTID_API_KEY` — Bytid API credential.
-- `BYTID_WEBHOOK_SECRET` — Bytid webhook signature secret.
-- `SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM_EMAIL` — SMTP relay settings.
+- `DATABASE_URL` â€” PostgreSQL connection URL in deployment; tests override it with SQLite.
+- `SECRET_KEY` â€” long random signing key for JWTs.
+- `PAYSTACK_SECRET_KEY` â€” Paystack test-mode secret key for sandbox use.
+- `PAYSTACK_MODE` â€” set to `test` for the Talent Nation assessment or `live` for production. The mode validates the key prefix; when unset, legacy key handling is preserved.
+- `BYTID_API_KEY` â€” Bytid API credential.
+- `BYTID_WEBHOOK_SECRET` â€” Bytid webhook signature secret.
+- `SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM_EMAIL` â€” SMTP relay settings.
 
 Optional email variables:
 
-- `SMTP_USERNAME`, `SMTP_PASSWORD` — SMTP authentication when required.
-- `SMTP_USE_SSL` — optional; defaults to `false` (STARTTLS is used). Enable only when the SMTP relay expects implicit TLS.
+- `SMTP_USERNAME`, `SMTP_PASSWORD` â€” SMTP authentication when required.
+- `SMTP_USE_SSL` â€” optional; defaults to `false` (STARTTLS is used). Enable only when the SMTP relay expects implicit TLS.
 
 Do not use live Paystack credentials during assessment or sandbox validation. Provider API calls were not made as part of local implementation or test runs.
 
@@ -83,7 +83,7 @@ Paystack transfer functionality requires Transfers to be enabled and webhook eve
 
 ## Database migrations
 
-Migrations are PostgreSQL-targeted. Review the revision history before deployment and apply migrations through the deployment's controlled migration step, never at application startup. Back up the database and rehearse migrations on a disposable PostgreSQL instance before promotion. SQLite metadata tests do not prove PostgreSQL migration behavior.
+Migrations are PostgreSQL-targeted. The Alembic migration chain has been successfully rehearsed against a separate PostgreSQL rehearsal database. Review the revision history and apply migrations through a controlled deployment step, never at application startup. Back up the database before any production migration. SQLite metadata tests do not prove PostgreSQL migration behavior.
 
 Useful local commands:
 
@@ -118,7 +118,7 @@ There is no built-in notification center, email queue/worker, or general API rat
 
 ## Assessment deliverables
 
-- [3–5 minute demonstration script](docs/DEMO.md)
+- [3â€“5 minute demonstration script](docs/DEMO.md)
 - [cURL endpoint examples](docs/CURL_EXAMPLES.md)
 - [Technology choices and limitations](docs/TECH_CHOICES.md)
 - [Postman sandbox workflow collection](postman/PaySplit.postman_collection.json)
