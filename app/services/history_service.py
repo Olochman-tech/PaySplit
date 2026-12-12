@@ -7,15 +7,32 @@ from app.models.salary_receipt import SalaryReceipt
 from app.models.wallet import Wallet
 
 
+def _eligible_salary_receipt_filters():
+    has_execution = (
+        select(SalaryAllocationExecution.id)
+        .where(SalaryAllocationExecution.salary_receipt_id == SalaryReceipt.id)
+        .exists()
+    )
+    return (
+        SalaryReceipt.provider == "paystack",
+        SalaryReceipt.status.in_(("pending", "initialization_failed")),
+        SalaryReceipt.provider_verified_at.is_not(None),
+        SalaryReceipt.provider_transaction_id.is_not(None),
+        ~has_execution,
+    )
+
+
 def list_salary_receipts(
     db: Session, *, user_id=None, status=None, start_at=None, end_at=None,
-    limit=50, offset=0,
+    eligible_only=False, limit=50, offset=0,
 ):
     statement = select(SalaryReceipt)
     if user_id is not None:
         statement = statement.where(SalaryReceipt.user_id == user_id)
     if status:
         statement = statement.where(SalaryReceipt.status == status)
+    if eligible_only:
+        statement = statement.where(*_eligible_salary_receipt_filters())
     if start_at:
         statement = statement.where(SalaryReceipt.created_at >= start_at)
     if end_at:
@@ -26,6 +43,22 @@ def list_salary_receipts(
         .limit(limit).offset(offset)
     ).all()
     return items, total
+
+
+def list_eligible_salary_receipt_batch(
+    db: Session,
+    *,
+    after_id=None,
+    limit=100,
+):
+    statement = select(SalaryReceipt).where(*_eligible_salary_receipt_filters())
+    if after_id is not None:
+        statement = statement.where(SalaryReceipt.id > after_id)
+    return list(
+        db.scalars(
+            statement.order_by(SalaryReceipt.id).limit(limit)
+        ).all()
+    )
 
 
 def get_salary_receipt_detail(db: Session, receipt_id, *, user_id=None):

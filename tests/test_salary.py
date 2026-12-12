@@ -9,6 +9,7 @@ import pytest
 
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -17,6 +18,8 @@ from app.core.database import get_db
 from app.models.base import Base
 from app.models.user import User
 from app.models.kyc import KYC
+from app.models.beneficiary import Beneficiary
+from app.models.beneficiary_transfer import BeneficiaryTransfer
 from app.models.salary_receipt import SalaryReceipt
 from app.models.webhook_event import WebhookEvent
 from app.models.ledger import LedgerAccount, LedgerEntry, LedgerTransaction
@@ -25,7 +28,8 @@ from app.models.salary_recovery_audit import SalaryReceiptRecoveryAudit
 from app.models.split_rule import SplitRule
 from app.models.wallet import Wallet
 from app.core.security import create_access_token
-from app.providers.paystack import PaystackAPIError
+from app.providers.paystack import PaystackAPIError, PaystackTransferUncertain
+from app.services.wallet_service import get_wallet_balance
 from tests.helpers import verify_latest_registered_email
 
 
@@ -542,6 +546,426 @@ def test_concurrent_duplicate_webhooks_create_one_salary_posting(
         app.dependency_overrides.clear()
         Base.metadata.drop_all(bind=engine)
         engine.dispose()
+
+
+def test_eligible_receipt_listing_is_verified_unprocessed_and_owner_scoped(
+    salary_test_environment,
+):
+    client, SessionLocal = salary_test_environment
+    with SessionLocal() as db:
+        owner = User(
+            first_name="Eligible", last_name="Owner",
+            email=f"eligible-owner-{uuid.uuid4().hex}@example.com",
+            password_hash="test-password-hash",
+        )
+        other = User(
+            first_name="Other", last_name="Owner",
+            email=f"eligible-other-{uuid.uuid4().hex}@example.com",
+            password_hash="test-password-hash",
+        )
+        db.add_all([owner, other])
+        db.flush()
+        eligible = SalaryReceipt(
+            user_id=owner.id, provider="paystack", provider_reference="PAY-ELIGIBLE",
+            provider_transaction_id="txn-eligible", provider_verified_at=datetime.now(timezone.utc),
+            amount_kobo=120000, currency="NGN", status="pending",
+        )
+        initialization_failed = SalaryReceipt(
+            user_id=owner.id, provider="paystack", provider_reference="PAY-INIT-FAILED",
+            provider_transaction_id="txn-init-failed",
+            provider_verified_at=datetime.now(timezone.utc), amount_kobo=100000,
+            currency="NGN", status="initialization_failed",
+        )
+        unverified = SalaryReceipt(
+            user_id=owner.id, provider="paystack", provider_reference="PAY-UNVERIFIED",
+            amount_kobo=100000, currency="NGN", status="pending",
+        )
+        already_received = SalaryReceipt(
+            user_id=owner.id, provider="paystack", provider_reference="PAY-RECEIVED",
+            provider_transaction_id="txn-received", provider_verified_at=datetime.now(timezone.utc),
+            amount_kobo=100000, currency="NGN", status="received",
+        )
+        other_owner = SalaryReceipt(
+            user_id=other.id, provider="paystack", provider_reference="PAY-OTHER-OWNER",
+            provider_transaction_id="txn-other", provider_verified_at=datetime.now(timezone.utc),
+            amount_kobo=100000, currency="NGN", status="pending",
+        )
+        already_allocated = SalaryReceipt(
+            user_id=owner.id, provider="paystack", provider_reference="PAY-ALLOCATED",
+            provider_transaction_id="txn-allocated", provider_verified_at=datetime.now(timezone.utc),
+            amount_kobo=100000, currency="NGN", status="pending",
+        )
+        db.add_all([
+            eligible, initialization_failed, unverified, already_received,
+            other_owner, already_allocated,
+        ])
+        db.flush()
+        db.add(SalaryAllocationExecution(
+            salary_receipt_id=already_allocated.id,
+            user_id=owner.id,
+            salary_kobo=100000,
+            total_allocated_kobo=0,
+            remaining_kobo=100000,
+            status="ready",
+        ))
+        db.commit()
+        owner_id = owner.id
+        eligible_ids = {str(eligible.id), str(initialization_failed.id)}
+        owner_token = create_access_token(owner_id)
+
+    response = client.get(
+        "/api/v1/salary/receipts?eligible_only=true",
+        headers={"Authorization": f"Bearer {owner_token}"},
+    )
+
+    assert response.status_code == 200
+    assert {item["id"] for item in response.json()["items"]} == eligible_ids
+
+
+def test_run_now_rejects_unverified_and_foreign_receipts(salary_test_environment, monkeypatch):
+    client, SessionLocal = salary_test_environment
+    with SessionLocal() as db:
+        owner = User(
+            first_name="Run", last_name="Owner",
+            email=f"run-owner-{uuid.uuid4().hex}@example.com",
+            password_hash="test-password-hash",
+        )
+        other = User(
+            first_name="Other", last_name="Owner",
+            email=f"run-other-{uuid.uuid4().hex}@example.com",
+            password_hash="test-password-hash",
+        )
+        db.add_all([owner, other])
+        db.flush()
+        unverified = SalaryReceipt(
+            user_id=owner.id, provider="paystack", provider_reference="PAY-RUN-UNVERIFIED",
+            amount_kobo=120000, currency="NGN", status="pending",
+        )
+        foreign = SalaryReceipt(
+            user_id=other.id, provider="paystack", provider_reference="PAY-RUN-FOREIGN",
+            provider_transaction_id="txn-foreign", provider_verified_at=datetime.now(timezone.utc),
+            amount_kobo=120000, currency="NGN", status="pending",
+        )
+        db.add_all([unverified, foreign])
+        db.commit()
+        unverified_id = unverified.id
+        foreign_id = foreign.id
+        owner_token = create_access_token(owner.id)
+
+    def unexpected_provider_call(*args, **kwargs):
+        raise AssertionError("Run Now must use stored verification evidence.")
+
+    monkeypatch.setattr("app.api.salary.verify_transaction", unexpected_provider_call)
+    headers = {"Authorization": f"Bearer {owner_token}"}
+    unverified_response = client.post(
+        f"/api/v1/salary/receipts/{unverified_id}/run-now",
+        headers=headers,
+        json={
+            "amount_kobo": 1,
+            "provider_reference": "forged",
+            "provider_verified": True,
+        },
+    )
+    foreign_response = client.post(
+        f"/api/v1/salary/receipts/{foreign_id}/run-now",
+        headers=headers,
+    )
+
+    assert unverified_response.status_code == 409
+    assert foreign_response.status_code == 404
+    with SessionLocal() as db:
+        assert db.query(LedgerTransaction).count() == 0
+        assert db.query(SalaryAllocationExecution).count() == 0
+
+
+def test_run_now_processes_stored_receipt_once_and_preserves_wallet_balance(
+    salary_test_environment,
+    monkeypatch,
+):
+    client, SessionLocal = salary_test_environment
+    with SessionLocal() as db:
+        user = User(
+            first_name="Run", last_name="Owner",
+            email=f"run-success-{uuid.uuid4().hex}@example.com",
+            password_hash="test-password-hash",
+        )
+        db.add(user)
+        db.flush()
+        receipt = SalaryReceipt(
+            user_id=user.id, provider="paystack", provider_reference="PAY-RUN-SUCCESS",
+            provider_transaction_id="txn-run-success",
+            provider_verified_at=datetime.now(timezone.utc), amount_kobo=120000,
+            currency="NGN", status="pending",
+        )
+        wallet = Wallet(user_id=user.id, name="Run wallet", category="Savings")
+        db.add_all([receipt, wallet])
+        db.flush()
+        db.add(SplitRule(
+            user_id=user.id,
+            destination_type="wallet",
+            destination_id=wallet.id,
+            allocation_type="fixed",
+            value=10000,
+            priority=1,
+            status="active",
+        ))
+        db.commit()
+        receipt_id = receipt.id
+        wallet_id = wallet.id
+        user_id = user.id
+        token = create_access_token(user_id)
+
+    def unexpected_provider_call(*args, **kwargs):
+        raise AssertionError("Run Now must not reverify an already verified payment.")
+
+    monkeypatch.setattr("app.api.salary.verify_transaction", unexpected_provider_call)
+    headers = {"Authorization": f"Bearer {token}"}
+    endpoint = f"/api/v1/salary/receipts/{receipt_id}/run-now"
+    first = client.post(
+        endpoint,
+        headers=headers,
+        json={"amount_kobo": 1, "provider_reference": "not-used"},
+    )
+    assert first.status_code == 200
+    assert first.json()["status"] == "success"
+    assert first.json()["transfer_statuses"] == []
+
+    with SessionLocal() as db:
+        balance_after_first = get_wallet_balance(db, user_id, wallet_id)["balance_kobo"]
+        transaction_count = db.query(LedgerTransaction).count()
+        entry_count = db.query(LedgerEntry).count()
+        allocation_count = db.query(SalaryAllocation).count()
+        assert balance_after_first == 10000
+        assert db.query(SalaryAllocationExecution).filter_by(
+            salary_receipt_id=receipt_id
+        ).count() == 1
+
+    repeated = client.post(endpoint, headers=headers)
+    assert repeated.status_code == 200
+    assert repeated.json()["status"] == "already_processed"
+
+    with SessionLocal() as db:
+        assert get_wallet_balance(db, user_id, wallet_id)["balance_kobo"] == balance_after_first
+        assert db.query(LedgerTransaction).count() == transaction_count
+        assert db.query(LedgerEntry).count() == entry_count
+        assert db.query(SalaryAllocation).count() == allocation_count
+
+
+def test_run_now_does_not_resubmit_uncertain_beneficiary_transfer(
+    salary_test_environment,
+    monkeypatch,
+):
+    client, SessionLocal = salary_test_environment
+    with SessionLocal() as db:
+        user = User(
+            first_name="Transfer", last_name="Owner",
+            email=f"run-transfer-{uuid.uuid4().hex}@example.com",
+            password_hash="test-password-hash",
+        )
+        db.add(user)
+        db.flush()
+        receipt = SalaryReceipt(
+            user_id=user.id, provider="paystack", provider_reference="PAY-RUN-TRANSFER",
+            provider_transaction_id="txn-run-transfer",
+            provider_verified_at=datetime.now(timezone.utc), amount_kobo=120000,
+            currency="NGN", status="pending",
+        )
+        beneficiary = Beneficiary(
+            user_id=user.id, name="Rent", category="Housing", bank_name="Test Bank",
+            bank_code="001", account_name="Landlord", account_number_last4="1234",
+            recipient_code=f"RCP_{uuid.uuid4().hex}",
+        )
+        db.add_all([receipt, beneficiary])
+        db.flush()
+        db.add(SplitRule(
+            user_id=user.id,
+            destination_type="beneficiary",
+            destination_id=beneficiary.id,
+            allocation_type="fixed",
+            value=40000,
+            priority=1,
+            status="active",
+        ))
+        db.commit()
+        receipt_id = receipt.id
+        token = create_access_token(user.id)
+
+    initiations = []
+
+    def uncertain_initiation(**kwargs):
+        initiations.append(kwargs)
+        raise PaystackTransferUncertain("provider outcome is uncertain")
+
+    monkeypatch.setattr(
+        "app.services.allocation_fulfillment.initiate_transfer",
+        uncertain_initiation,
+    )
+    monkeypatch.setattr(
+        "app.services.allocation_fulfillment.verify_transfer",
+        lambda _reference: (_ for _ in ()).throw(PaystackAPIError("unavailable")),
+    )
+    headers = {"Authorization": f"Bearer {token}"}
+    endpoint = f"/api/v1/salary/receipts/{receipt_id}/run-now"
+    first = client.post(endpoint, headers=headers)
+    repeated = client.post(endpoint, headers=headers)
+
+    assert first.status_code == 200
+    assert first.json()["transfer_statuses"] == ["uncertain"]
+    assert repeated.status_code == 200
+    assert repeated.json()["status"] == "already_processed"
+    assert len(initiations) == 1
+    with SessionLocal() as db:
+        transfer = db.query(BeneficiaryTransfer).one()
+        allocation = db.query(SalaryAllocation).one()
+        reserve = db.query(LedgerTransaction).filter_by(
+            idempotency_key=f"salary-beneficiary-reserve:{allocation.id}"
+        ).one()
+        assert transfer.status == "uncertain"
+        assert allocation.fulfillment_status == "uncertain"
+        assert reserve.status == "posted"
+
+
+@pytest.mark.parametrize("competing_action", ["run_now", "webhook", "admin_reprocess"])
+def test_concurrent_run_now_and_existing_processor_create_one_execution(
+    tmp_path,
+    monkeypatch,
+    competing_action,
+):
+    database_path = tmp_path / "concurrent-run-now.sqlite"
+    engine = create_engine(
+        f"sqlite:///{database_path}",
+        connect_args={"check_same_thread": False, "timeout": 10},
+    )
+    Base.metadata.create_all(bind=engine)
+    TestingSessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+
+    def override_get_db():
+        db = TestingSessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    secret = "test-paystack-secret"
+    monkeypatch.setenv("PAYSTACK_SECRET_KEY", secret)
+    monkeypatch.setattr(
+        "app.api.paystack_webhook.verify_transaction",
+        lambda reference: {
+            "status": "success", "reference": reference, "amount": 120000,
+            "currency": "NGN", "id": 777,
+        },
+    )
+    with TestingSessionLocal() as db:
+        user = User(
+            first_name="Concurrent", last_name="Run",
+            email=f"concurrent-run-{uuid.uuid4().hex}@example.com",
+            password_hash="test-password-hash",
+        )
+        admin = User(
+            first_name="Concurrent", last_name="Admin",
+            email=f"concurrent-admin-{uuid.uuid4().hex}@example.com",
+            password_hash="test-password-hash",
+            role="admin",
+        )
+        db.add_all([user, admin])
+        db.flush()
+        receipt = SalaryReceipt(
+            user_id=user.id, provider="paystack", provider_reference="PAY-RUN-RACE",
+            provider_transaction_id="777", provider_verified_at=datetime.now(timezone.utc),
+            amount_kobo=120000, currency="NGN", status="pending",
+        )
+        db.add(receipt)
+        db.commit()
+        receipt_id = receipt.id
+        token = create_access_token(user.id)
+        admin_token = create_access_token(admin.id)
+
+    try:
+        headers = {"Authorization": f"Bearer {token}"}
+        admin_headers = {"Authorization": f"Bearer {admin_token}"}
+
+        def submit_action(client, action):
+            if action == "run_now":
+                return client.post(
+                    f"/api/v1/salary/receipts/{receipt_id}/run-now",
+                    headers=headers,
+                )
+            if action == "webhook":
+                return post_salary_webhook(
+                    client, secret, "PAY-RUN-RACE", 777
+                )
+            return client.post(
+                f"/api/v1/salary/admin/receipts/{receipt_id}/reprocess",
+                headers=admin_headers,
+            )
+
+        with TestClient(app) as client_one, TestClient(app) as client_two:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first = pool.submit(submit_action, client_one, "run_now")
+                second = pool.submit(submit_action, client_two, competing_action)
+                responses = [first.result(), second.result()]
+            assert all(response.status_code in {200, 503} for response in responses)
+            for index, response in enumerate(responses):
+                if response.status_code == 503:
+                    retry = submit_action(
+                        client_one if index == 0 else client_two,
+                        "run_now" if index == 0 else competing_action,
+                    )
+                    assert retry.status_code == 200
+        with TestingSessionLocal() as db:
+            assert db.get(SalaryReceipt, receipt_id).status == "received"
+            assert db.query(SalaryAllocationExecution).filter_by(
+                salary_receipt_id=receipt_id
+            ).count() == 1
+            assert db.query(LedgerTransaction).filter_by(
+                idempotency_key=f"salary-receipt:{receipt_id}"
+            ).count() == 1
+            assert db.query(LedgerEntry).count() == 2
+    finally:
+        app.dependency_overrides.clear()
+        Base.metadata.drop_all(bind=engine)
+        engine.dispose()
+
+
+def test_run_now_database_error_is_retryable_without_partial_processing(
+    salary_test_environment,
+    monkeypatch,
+):
+    client, SessionLocal = salary_test_environment
+    with SessionLocal() as db:
+        user = User(
+            first_name="Database", last_name="Failure",
+            email=f"run-db-failure-{uuid.uuid4().hex}@example.com",
+            password_hash="test-password-hash",
+        )
+        db.add(user)
+        db.flush()
+        receipt = SalaryReceipt(
+            user_id=user.id, provider="paystack", provider_reference="PAY-RUN-DB-FAIL",
+            provider_transaction_id="txn-run-db-fail",
+            provider_verified_at=datetime.now(timezone.utc), amount_kobo=120000,
+            currency="NGN", status="pending",
+        )
+        db.add(receipt)
+        db.commit()
+        receipt_id = receipt.id
+        token = create_access_token(user.id)
+
+    def fail_processing(*args, **kwargs):
+        raise OperationalError("process", {}, RuntimeError("database unavailable"))
+
+    monkeypatch.setattr("app.api.salary.process_confirmed_salary", fail_processing)
+    response = client.post(
+        f"/api/v1/salary/receipts/{receipt_id}/run-now",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 503
+    with SessionLocal() as db:
+        assert db.get(SalaryReceipt, receipt_id).status == "pending"
+        assert db.query(LedgerTransaction).count() == 0
+        assert db.query(SalaryAllocationExecution).count() == 0
 
 
 def test_only_admin_can_reprocess_verified_pending_receipts(

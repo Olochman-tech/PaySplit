@@ -35,7 +35,7 @@
 
 ### 3:20–4:20 — History and authorization
 
-1. Show `GET /api/v1/salary/receipts` and a receipt detail, then the wallet transaction history and CSV statement.
+1. Show `GET /api/v1/salary/receipts`, filter with `eligible_only=true`, and use `POST /api/v1/salary/receipts/{receipt_id}/run-now` for a verified pending receipt. Repeat the request to demonstrate that it does not allocate twice. Then show receipt detail, wallet transaction history, and the CSV statement.
 2. Show beneficiary transfer history. Explain that `allocated` is an assignment, `pending`/`uncertain` is reserved but unresolved, and only verified transfer success is fulfilment.
 3. Try `GET /api/v1/admin/summary` with the customer token (expect 403), then log in with the separate admin test account and show the summary and paginated views.
 

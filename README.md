@@ -54,7 +54,7 @@ Interactive OpenAPI documentation is served at `/docs`; the schema is at `/opena
 | Wallets | `POST/GET /wallets`, `GET /wallets/{wallet_id}/balance`, `GET /wallets/{wallet_id}/transactions`, `GET /wallets/{wallet_id}/statement.csv` |
 | Beneficiaries | `POST/GET /beneficiaries`, `GET /beneficiaries/{beneficiary_id}/transfers` |
 | Split rules | `POST/GET /split-rules`, `PATCH /split-rules/{rule_id}`, `PATCH /split-rules/{rule_id}/status`, `POST /split-rules/preview` |
-| Salary | `POST /salary/payments`, `GET /salary/receipts`, `GET /salary/receipts/{receipt_id}` |
+| Salary | `POST /salary/payments`, `GET /salary/receipts` (including `eligible_only=true`), `GET /salary/receipts/{receipt_id}`, `POST /salary/receipts/{receipt_id}/run-now` |
 | Paystack callbacks | `/webhooks/paystack` |
 | Administration | `GET /admin/summary`, `GET /admin/users`, `GET /admin/salary-receipts`, `GET /admin/transfers`; verified receipt recovery at `POST /salary/admin/receipts/{receipt_id}/reprocess` |
 
@@ -112,9 +112,10 @@ Tests use isolated SQLite schemas and mocked email/provider calls. They do not v
 2. Validate the complete Alembic chain and rehearse it against disposable PostgreSQL with representative data.
 3. Configure Bytid and Paystack webhook URLs and verify signatures using provider test events.
 4. Start the service with `uvicorn app.main:app --host 0.0.0.0 --port <platform-port>` behind HTTPS and a managed process supervisor.
-5. Confirm `/health`, email delivery, database connectivity, and sandbox-only provider behavior before assessment demonstration.
+5. Configure a separate Render Cron Job using the same application release and PostgreSQL `DATABASE_URL`, with command `python -m app.services.salary_scheduler` and schedule `*/5 * * * *` (UTC). Do not start this job in each web worker or at web-service startup. Configure Paystack credentials through Render's secret manager; use test mode for assessment.
+6. Confirm `/health`, email delivery, database connectivity, and sandbox-only provider behavior before assessment demonstration.
 
-There is no built-in notification center, email queue/worker, or general API rate limiter. Email verification and reset messages are sent synchronously through SMTP; production deployments should account for SMTP latency and availability. PostgreSQL-specific locking behavior and real provider transactions have not been verified end to end. The Alembic migration chain was successfully rehearsed against a separate PostgreSQL rehearsal database; no production database migration was performed.
+The scheduled salary job is an external Render Cron process, not an in-process scheduler. It polls only provider-verified, unallocated receipts and uses the existing receipt locks and unique execution constraint, so overlapping/restarted jobs do not create a second allocation. It also recovers persisted unfinished transfers through the existing verify-before-retry flow. Configure the Cron Job separately; this repository does not include a Render deployment manifest. There is no built-in notification center, email queue/worker, or general API rate limiter. Email verification and reset messages are sent synchronously through SMTP; production deployments should account for SMTP latency and availability. PostgreSQL-specific locking behavior and real provider transactions have not been verified end to end. The Alembic migration chain was successfully rehearsed against a separate PostgreSQL rehearsal database; no production database migration was performed.
 
 ## Assessment deliverables
 

@@ -72,6 +72,10 @@ Neon provides the hosted PostgreSQL database environment used by the project.
 
 A separate PostgreSQL rehearsal database was used for migration verification without performing a production database migration.
 
+### Scheduled salary processing
+
+Salary receipts are normally allocated synchronously after a successfully verified Paystack webhook. A separate Render Cron Job can run `python -m app.services.salary_scheduler` on `*/5 * * * *` (UTC) to recover verified receipts left pending and unfinished transfer records. It uses persisted receipt evidence, existing row locks, unique execution constraints, and the existing transfer verification path; no in-process scheduler or additional dependency is required. Configure it as a separate Cron service against the same application release and database, not as startup work in every web instance. No Render deployment manifest is committed.
+
 ## 11. Testing and API Documentation
 
 ### Pytest

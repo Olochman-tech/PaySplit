@@ -83,14 +83,20 @@ curl -i "$BASE_URL/api/v1/salary/payments" \
 curl -i "$BASE_URL/api/v1/salary/receipts?limit=20&offset=0" \
   -H "Authorization: Bearer $TOKEN"
 
+curl -i "$BASE_URL/api/v1/salary/receipts?eligible_only=true" \
+  -H "Authorization: Bearer $TOKEN"
+
 curl -i "$BASE_URL/api/v1/salary/receipts/<receipt-id>" \
+  -H "Authorization: Bearer $TOKEN"
+
+curl -i -X POST "$BASE_URL/api/v1/salary/receipts/<receipt-id>/run-now" \
   -H "Authorization: Bearer $TOKEN"
 
 curl -i "$BASE_URL/api/v1/beneficiaries/<beneficiary-id>/transfers?limit=20" \
   -H "Authorization: Bearer $TOKEN"
 ```
 
-The payment endpoint initializes a Paystack checkout. Complete payments only in sandbox. Paystack webhooks must have a valid signature and server-side transaction verification; do not synthesize success callbacks.
+The payment endpoint initializes a Paystack checkout. Complete payments only in sandbox. Paystack webhooks must have a valid signature and server-side transaction verification; do not synthesize success callbacks. `eligible_only=true` lists only the signed-in user's Paystack-verified receipts with no allocation execution. Run Now accepts no payment details; it processes stored verification evidence once and does not rerun an already-processed receipt.
 
 ## Admin views
 

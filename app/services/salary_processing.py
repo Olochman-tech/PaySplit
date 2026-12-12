@@ -69,15 +69,23 @@ def record_verified_paystack_payment(
     return True
 
 
-def process_confirmed_salary(db: Session, receipt_id: uuid.UUID, verified: dict) -> bool:
+def process_confirmed_salary(
+    db: Session,
+    receipt_id: uuid.UUID,
+    verified: dict,
+    *,
+    expected_user_id: uuid.UUID | None = None,
+) -> bool:
     """Persist receipt confirmation, its journal, and allocation instructions atomically.
 
-    Returns False when another delivery already completed this receipt.
+    Returns False when another delivery already completed or allocated this receipt.
     The caller owns the SQLAlchemy transaction and must commit or roll it back.
     """
+    receipt_statement = select(SalaryReceipt).where(SalaryReceipt.id == receipt_id)
+    if expected_user_id is not None:
+        receipt_statement = receipt_statement.where(SalaryReceipt.user_id == expected_user_id)
     receipt = db.scalar(
-        select(SalaryReceipt)
-        .where(SalaryReceipt.id == receipt_id)
+        receipt_statement
         .with_for_update()
         .execution_options(populate_existing=True)
     )
@@ -166,6 +174,14 @@ def process_confirmed_salary(db: Session, receipt_id: uuid.UUID, verified: dict)
             raise InvalidSalaryAllocationRule(
                 "Allocation destination does not match its owned split rule destination."
             )
+
+    existing_execution_id = db.scalar(
+        select(SalaryAllocationExecution.id).where(
+            SalaryAllocationExecution.salary_receipt_id == receipt.id
+        )
+    )
+    if existing_execution_id is not None:
+        return False
 
     transaction_idempotency_key = f"salary-receipt:{receipt.id}"
     transaction = create_ledger_transaction(

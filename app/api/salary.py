@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 from typing import Literal
 from fastapi import Query
@@ -14,6 +14,7 @@ from app.services.history_service import get_salary_receipt_detail, list_salary_
 from app.core.database import get_db
 from app.core.dependencies import get_current_user
 from app.models.kyc import KYC
+from app.models.salary_allocation import SalaryAllocationExecution
 from app.models.salary_receipt import SalaryReceipt
 from app.models.salary_recovery_audit import SalaryReceiptRecoveryAudit
 from app.models.webhook_event import WebhookEvent
@@ -100,6 +101,150 @@ def create_salary_payment(
         authorization_url=checkout["authorization_url"],
         status="pending"
     )
+
+
+def _salary_receipt_has_processing_result(
+    db: Session,
+    receipt_id: uuid.UUID,
+    user_id: uuid.UUID,
+) -> bool:
+    received_receipt_id = db.scalar(
+        select(SalaryReceipt.id).where(
+            SalaryReceipt.id == receipt_id,
+            SalaryReceipt.user_id == user_id,
+            SalaryReceipt.status == "received",
+        )
+    )
+    execution_id = db.scalar(
+        select(SalaryAllocationExecution.id).where(
+            SalaryAllocationExecution.salary_receipt_id == receipt_id,
+            SalaryAllocationExecution.user_id == user_id,
+        )
+    )
+    return received_receipt_id is not None or execution_id is not None
+
+
+@router.post("/receipts/{receipt_id}/run-now")
+def run_salary_receipt_now(
+    receipt_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if current_user.role != "user":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only regular user accounts can process salary receipts.",
+        )
+
+    try:
+        receipt = db.scalar(
+            select(SalaryReceipt)
+            .where(
+                SalaryReceipt.id == receipt_id,
+                SalaryReceipt.user_id == current_user.id,
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    except SQLAlchemyError as error:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Salary receipt eligibility could not be checked. Retry safely.",
+        ) from error
+    if receipt is None:
+        db.rollback()
+        raise HTTPException(status_code=404, detail="Salary receipt not found.")
+    if receipt.status == "received":
+        db.rollback()
+        return {"status": "already_processed"}
+    if (
+        receipt.provider != "paystack"
+        or receipt.status not in {"pending", "initialization_failed"}
+        or receipt.provider_transaction_id is None
+        or receipt.provider_verified_at is None
+    ):
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Only Paystack-verified, unprocessed salary receipts can be run.",
+        )
+
+    try:
+        existing_execution = db.scalar(
+            select(SalaryAllocationExecution.id).where(
+                SalaryAllocationExecution.salary_receipt_id == receipt.id
+            )
+        )
+    except SQLAlchemyError as error:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Salary receipt eligibility could not be checked. Retry safely.",
+        ) from error
+    if existing_execution is not None:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Salary receipt already has an allocation execution.",
+        )
+
+    try:
+        processed = process_confirmed_salary(
+            db,
+            receipt.id,
+            {"id": receipt.provider_transaction_id},
+            expected_user_id=current_user.id,
+        )
+        if not processed:
+            db.rollback()
+            return {"status": "already_processed"}
+        db.commit()
+    except InvalidSalaryAllocationRule as error:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Salary allocation rules require correction before processing.",
+        ) from error
+    except (InvalidVerifiedSalaryPayment, ValueError) as error:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Salary receipt is no longer eligible for processing.",
+        ) from error
+    except IntegrityError as error:
+        db.rollback()
+        if _salary_receipt_has_processing_result(db, receipt_id, current_user.id):
+            return {"status": "already_processed"}
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Salary processing could not be recorded. Retry safely.",
+        ) from error
+    except SQLAlchemyError as error:
+        db.rollback()
+        if _salary_receipt_has_processing_result(db, receipt_id, current_user.id):
+            return {"status": "already_processed"}
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Salary processing could not be recorded. Retry safely.",
+        ) from error
+
+    try:
+        transfer_statuses = dispatch_receipt_transfers(db, receipt.id)
+    except SQLAlchemyError as error:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                "Salary was processed, but transfer dispatch status could not be "
+                "retrieved. Check the receipt before retrying."
+            ),
+        ) from error
+    return {
+        "status": "success",
+        "message": "Verified salary receipt was processed.",
+        "transfer_statuses": transfer_statuses,
+    }
 
 
 @router.post("/admin/receipts/{receipt_id}/reprocess")
@@ -483,6 +628,7 @@ def list_my_salary_receipts(
     status_filter: Literal["pending", "received", "initialization_failed", "failed"] | None = Query(
         default=None, alias="status"
     ),
+    eligible_only: bool = Query(default=False),
     start_at: datetime | None = None,
     end_at: datetime | None = None,
     limit: int = Query(default=50, ge=1, le=100),
@@ -494,7 +640,8 @@ def list_my_salary_receipts(
         raise HTTPException(status_code=422, detail="start_at must be before or equal to end_at.")
     items, total = list_salary_receipts(
         db, user_id=current_user.id, status=status_filter,
-        start_at=start_at, end_at=end_at, limit=limit, offset=offset,
+        start_at=start_at, end_at=end_at, eligible_only=eligible_only,
+        limit=limit, offset=offset,
     )
     return {"items": items, "total": total, "limit": limit, "offset": offset}
 
