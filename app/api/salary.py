@@ -1,3 +1,4 @@
+import logging
 import secrets
 import uuid
 from datetime import datetime, timezone
@@ -32,8 +33,20 @@ from app.services.salary_processing import (
     record_verified_paystack_payment,
 )
 from app.services.allocation_fulfillment import dispatch_receipt_transfers
+from app.services.notification_outbox_service import deliver_pending_notifications
 
 router = APIRouter(prefix="/api/v1/salary", tags=["Salary"])
+logger = logging.getLogger(__name__)
+
+
+def _deliver_notifications_safely(db: Session) -> None:
+    try:
+        deliver_pending_notifications(db)
+    except Exception as error:
+        logger.warning(
+            "Salary notification delivery deferred (%s).",
+            type(error).__name__,
+        )
 
 
 @router.post(
@@ -157,6 +170,7 @@ def run_salary_receipt_now(
         raise HTTPException(status_code=404, detail="Salary receipt not found.")
     if receipt.status == "received":
         db.rollback()
+        _deliver_notifications_safely(db)
         return {"status": "already_processed"}
     if (
         receipt.provider != "paystack"
@@ -198,6 +212,7 @@ def run_salary_receipt_now(
         )
         if not processed:
             db.rollback()
+            _deliver_notifications_safely(db)
             return {"status": "already_processed"}
         db.commit()
     except InvalidSalaryAllocationRule as error:
@@ -215,6 +230,7 @@ def run_salary_receipt_now(
     except IntegrityError as error:
         db.rollback()
         if _salary_receipt_has_processing_result(db, receipt_id, current_user.id):
+            _deliver_notifications_safely(db)
             return {"status": "already_processed"}
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -223,6 +239,7 @@ def run_salary_receipt_now(
     except SQLAlchemyError as error:
         db.rollback()
         if _salary_receipt_has_processing_result(db, receipt_id, current_user.id):
+            _deliver_notifications_safely(db)
             return {"status": "already_processed"}
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -240,6 +257,7 @@ def run_salary_receipt_now(
                 "retrieved. Check the receipt before retrying."
             ),
         ) from error
+    _deliver_notifications_safely(db)
     return {
         "status": "success",
         "message": "Verified salary receipt was processed.",

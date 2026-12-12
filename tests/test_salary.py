@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 import pytest
 
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -23,18 +23,30 @@ from app.models.beneficiary_transfer import BeneficiaryTransfer
 from app.models.salary_receipt import SalaryReceipt
 from app.models.webhook_event import WebhookEvent
 from app.models.ledger import LedgerAccount, LedgerEntry, LedgerTransaction
+from app.models.notification_outbox import NotificationOutbox
 from app.models.salary_allocation import SalaryAllocation, SalaryAllocationExecution
 from app.models.salary_recovery_audit import SalaryReceiptRecoveryAudit
 from app.models.split_rule import SplitRule
 from app.models.wallet import Wallet
 from app.core.security import create_access_token
 from app.providers.paystack import PaystackAPIError, PaystackTransferUncertain
+from app.services.salary_processing import evaluate_allocations as evaluate_salary_allocations
+from app.services.email_service import EmailDeliveryUnavailable
+from app.services.notification_outbox_service import deliver_pending_notifications
 from app.services.wallet_service import get_wallet_balance
 from tests.helpers import verify_latest_registered_email
 
 
 @pytest.fixture
-def salary_test_environment():
+def salary_test_environment(monkeypatch):
+    monkeypatch.setattr(
+        "app.api.salary.deliver_pending_notifications",
+        lambda *_args: {},
+    )
+    monkeypatch.setattr(
+        "app.api.paystack_webhook.deliver_pending_notifications",
+        lambda *_args: {},
+    )
     engine = create_engine(
         "sqlite://",
         connect_args={"check_same_thread": False},
@@ -179,6 +191,33 @@ def test_paystack_webhook_verifies_and_deduplicates_payment(
     monkeypatch
 ):
     client, SessionLocal = salary_test_environment
+    delivery_observations = []
+
+    def smtp_failure(*_args):
+        raise EmailDeliveryUnavailable("private SMTP response")
+
+    monkeypatch.setattr(
+        "app.services.notification_outbox_service.email_service.send_email",
+        smtp_failure,
+    )
+    real_delivery = deliver_pending_notifications
+
+    def deliver_after_commit(db):
+        with SessionLocal() as verification_db:
+            committed_receipt = verification_db.scalar(
+                select(SalaryReceipt).where(
+                    SalaryReceipt.provider_reference == "PAY-TEST-123"
+                )
+            )
+            assert committed_receipt.status == "received"
+            assert verification_db.query(NotificationOutbox).count() == 3
+            delivery_observations.append(True)
+        return real_delivery(db)
+
+    monkeypatch.setattr(
+        "app.api.paystack_webhook.deliver_pending_notifications",
+        deliver_after_commit,
+    )
 
     secret = "test-paystack-secret"
     monkeypatch.setenv("PAYSTACK_SECRET_KEY", secret)
@@ -307,6 +346,27 @@ def test_paystack_webhook_verifies_and_deduplicates_payment(
         assert len(allocations) == 1
         assert allocations[0].allocated_kobo == 50000
         assert allocations[0].status == "allocated"
+        notifications = db.query(NotificationOutbox).order_by(
+            NotificationOutbox.notification_type
+        ).all()
+        receipt_owner = db.get(User, receipt.user_id)
+        assert {item.notification_type for item in notifications} == {
+            "salary_received",
+            "salary_allocation_completed",
+            "wallet_allocation_completed",
+        }
+        assert {item.recipient_email for item in notifications} == {
+            receipt_owner.email
+        }
+        assert {item.idempotency_key for item in notifications} == {
+            f"salary-received:{receipt.id}",
+            f"salary-allocation-completed:{execution.id}",
+            f"wallet-allocation-completed:{allocations[0].id}",
+        }
+        assert next(
+            item for item in notifications
+            if item.notification_type == "wallet_allocation_completed"
+        ).message == "NGN 500.00 has been credited to your Savings wallet."
 
     duplicate = client.post(
         "/api/v1/webhooks/paystack",
@@ -316,6 +376,7 @@ def test_paystack_webhook_verifies_and_deduplicates_payment(
 
     assert duplicate.status_code == 200
     assert duplicate.json()["status"] == "duplicate"
+    assert delivery_observations == [True, True]
 
     with SessionLocal() as db:
         assert db.query(LedgerTransaction).filter_by(
@@ -324,6 +385,13 @@ def test_paystack_webhook_verifies_and_deduplicates_payment(
         assert db.query(SalaryAllocationExecution).filter_by(
             salary_receipt_id=receipt.id
         ).count() == 1
+        assert db.query(NotificationOutbox).count() == 3
+        assert all(
+            item.status == "pending"
+            and item.last_error_category == "email_delivery_unavailable"
+            for item in db.query(NotificationOutbox).all()
+        )
+        assert db.query(NotificationOutbox).count() == 3
 
 
 def test_failed_allocation_rolls_back_and_retry_posts_once(
@@ -347,8 +415,7 @@ def test_failed_allocation_rolls_back_and_retry_posts_once(
         raise RuntimeError("temporary allocation persistence failure")
 
     monkeypatch.setattr(
-        "app.services.salary_processing.evaluate_allocations",
-        failing_evaluation,
+        "app.services.salary_processing.evaluate_allocations", failing_evaluation
     )
     first = post_salary_webhook(client, secret, "PAY-RETRY", 765)
     assert first.status_code == 503
@@ -357,8 +424,12 @@ def test_failed_allocation_rolls_back_and_retry_posts_once(
         assert db.get(SalaryReceipt, receipt_id).status == "pending"
         assert db.query(LedgerTransaction).count() == 0
         assert db.query(SalaryAllocationExecution).count() == 0
+        assert db.query(NotificationOutbox).count() == 0
 
-    monkeypatch.undo()
+    monkeypatch.setattr(
+        "app.services.salary_processing.evaluate_allocations",
+        evaluate_salary_allocations,
+    )
     monkeypatch.setenv("PAYSTACK_SECRET_KEY", secret)
     monkeypatch.setattr(
         "app.api.paystack_webhook.verify_transaction",
@@ -377,6 +448,7 @@ def test_failed_allocation_rolls_back_and_retry_posts_once(
         assert db.query(LedgerTransaction).count() == 1
         assert db.query(LedgerEntry).count() == 2
         assert db.query(SalaryAllocationExecution).count() == 1
+        assert db.query(NotificationOutbox).count() == 2
 
 
 def test_no_active_rules_persists_empty_execution_and_no_overallocation(
@@ -683,6 +755,29 @@ def test_run_now_processes_stored_receipt_once_and_preserves_wallet_balance(
     monkeypatch,
 ):
     client, SessionLocal = salary_test_environment
+    delivery_observations = []
+
+    def smtp_failure(*_args):
+        raise EmailDeliveryUnavailable("private SMTP response")
+
+    monkeypatch.setattr(
+        "app.services.notification_outbox_service.email_service.send_email",
+        smtp_failure,
+    )
+    real_delivery = deliver_pending_notifications
+
+    def deliver_after_commit(db):
+        with SessionLocal() as verification_db:
+            committed_receipt = verification_db.get(SalaryReceipt, receipt_id)
+            assert committed_receipt.status == "received"
+            assert verification_db.query(NotificationOutbox).count() == 3
+            delivery_observations.append(True)
+        return real_delivery(db)
+
+    monkeypatch.setattr(
+        "app.api.salary.deliver_pending_notifications",
+        deliver_after_commit,
+    )
     with SessionLocal() as db:
         user = User(
             first_name="Run", last_name="Owner",
@@ -743,12 +838,19 @@ def test_run_now_processes_stored_receipt_once_and_preserves_wallet_balance(
     repeated = client.post(endpoint, headers=headers)
     assert repeated.status_code == 200
     assert repeated.json()["status"] == "already_processed"
+    assert delivery_observations == [True, True]
 
     with SessionLocal() as db:
         assert get_wallet_balance(db, user_id, wallet_id)["balance_kobo"] == balance_after_first
         assert db.query(LedgerTransaction).count() == transaction_count
         assert db.query(LedgerEntry).count() == entry_count
         assert db.query(SalaryAllocation).count() == allocation_count
+        assert db.query(NotificationOutbox).count() == 3
+        assert all(
+            item.status == "pending"
+            and item.last_error_category == "email_delivery_unavailable"
+            for item in db.query(NotificationOutbox).all()
+        )
 
 
 def test_run_now_does_not_resubmit_uncertain_beneficiary_transfer(

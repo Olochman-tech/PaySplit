@@ -21,6 +21,7 @@ from app.services.ledger_service import (
     get_or_create_user_account,
     post_ledger_transaction,
 )
+from app.services.notification_outbox_service import enqueue_notification
 
 
 class InvalidSalaryAllocationRule(Exception):
@@ -241,4 +242,27 @@ def process_confirmed_salary(
 
     receipt.status = "received"
     receipt.received_at = datetime.now(timezone.utc)
+    amount_whole, amount_fraction = divmod(receipt.amount_kobo, 100)
+    amount = f"NGN {amount_whole:,}.{amount_fraction:02d}"
+    enqueue_notification(
+        db,
+        user_id=receipt_user.id,
+        recipient_email=receipt_user.email,
+        notification_type="salary_received",
+        idempotency_key=f"salary-received:{receipt.id}",
+        subject="Salary received",
+        message=f"Your salary payment of {amount} has been received and recorded.",
+    )
+    enqueue_notification(
+        db,
+        user_id=receipt_user.id,
+        recipient_email=receipt_user.email,
+        notification_type="salary_allocation_completed",
+        idempotency_key=f"salary-allocation-completed:{execution.id}",
+        subject="Salary allocation processing complete",
+        message=(
+            "Allocation processing for your confirmed salary is complete. "
+            "Any beneficiary transfers are handled separately and may still be processing."
+        ),
+    )
     return True

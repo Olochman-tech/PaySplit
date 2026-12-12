@@ -11,6 +11,7 @@ from app.models.salary_allocation import SalaryAllocationExecution
 from app.models.salary_receipt import SalaryReceipt
 from app.services.allocation_fulfillment import dispatch_receipt_transfers
 from app.services.history_service import list_eligible_salary_receipt_batch
+from app.services.notification_outbox_service import deliver_pending_notifications
 from app.services.salary_processing import (
     InvalidSalaryAllocationRule,
     InvalidVerifiedSalaryPayment,
@@ -69,6 +70,10 @@ def run_scheduled_salary_processing(
     and transfer idempotency are enforced by the existing database constraints
     and row locks, not by this job's lifetime.
     """
+    if db.in_transaction():
+        raise RuntimeError(
+            "The salary scheduler requires a fresh, exclusively owned SQLAlchemy session."
+        )
     if receipt_batch_size < 1 or transfer_batch_size < 1:
         raise ValueError("Batch sizes must be positive.")
 
@@ -78,6 +83,11 @@ def run_scheduled_salary_processing(
         "failed_receipts": 0,
         "transfer_receipts_checked": 0,
         "uncertain_transfers": 0,
+        "notifications_sent": 0,
+        "notifications_retrying": 0,
+        "notifications_failed": 0,
+        "notification_stale_claims": 0,
+        "notification_dispatch_errors": 0,
     }
     processed_receipt_ids: set[UUID] = set()
     cursor_id: UUID | None = None
@@ -148,6 +158,23 @@ def run_scheduled_salary_processing(
             result["transfer_receipts_checked"] += 1
             result["uncertain_transfers"] += transfer_statuses.count("uncertain")
 
+    # All salary and transfer work is committed before the independent
+    # notification-delivery sessions start.
+    db.rollback()
+    try:
+        notification_result = deliver_pending_notifications(db)
+    except Exception as error:
+        logger.warning(
+            "Notification outbox delivery deferred (%s).",
+            type(error).__name__,
+        )
+        result["notification_dispatch_errors"] += 1
+    else:
+        result["notifications_sent"] = notification_result["sent"]
+        result["notifications_retrying"] = notification_result["retrying"]
+        result["notifications_failed"] = notification_result["failed"]
+        result["notification_stale_claims"] = notification_result["stale_claims"]
+
     return result
 
 
@@ -167,7 +194,11 @@ def main() -> int:
         f"already_processed={result['already_processed']} "
         f"failed={result['failed_receipts']} "
         f"transfer_receipts_checked={result['transfer_receipts_checked']} "
-        f"uncertain_transfers={result['uncertain_transfers']}"
+        f"uncertain_transfers={result['uncertain_transfers']} "
+        f"notifications_sent={result['notifications_sent']} "
+        f"notifications_retrying={result['notifications_retrying']} "
+        f"notifications_failed={result['notifications_failed']} "
+        f"notification_dispatch_errors={result['notification_dispatch_errors']}"
     )
     return 1 if result["failed_receipts"] else 0
 

@@ -10,18 +10,27 @@ from app.models.base import Base
 from app.models.beneficiary import Beneficiary
 from app.models.beneficiary_transfer import BeneficiaryTransfer
 from app.models.ledger import LedgerTransaction
+from app.models.notification_outbox import NotificationOutbox
 from app.models.salary_allocation import SalaryAllocation, SalaryAllocationExecution
 from app.models.salary_receipt import SalaryReceipt
 from app.models.split_rule import SplitRule
 from app.models.user import User
 from app.models.wallet import Wallet
 from app.providers.paystack import PaystackAPIError, PaystackTransferUncertain
+from app.services.email_service import EmailDeliveryUnavailable
 from app.services.history_service import list_eligible_salary_receipt_batch
-from app.services.salary_scheduler import run_scheduled_salary_processing
+from app.services.salary_scheduler import (
+    main as salary_scheduler_main,
+    run_scheduled_salary_processing,
+)
 
 
 @pytest.fixture
-def scheduler_sessions():
+def scheduler_sessions(monkeypatch):
+    monkeypatch.setattr(
+        "app.services.notification_outbox_service.email_service.send_email",
+        lambda *_args: None,
+    )
     engine = create_engine(
         "sqlite://",
         connect_args={"check_same_thread": False},
@@ -60,6 +69,22 @@ def _new_verified_receipt(db, user: User, reference: str) -> SalaryReceipt:
     db.add(receipt)
     db.flush()
     return receipt
+
+
+def test_scheduler_rejects_session_already_in_transaction(scheduler_sessions):
+    with scheduler_sessions() as db:
+        db.execute(select(User.id).limit(1))
+        assert db.in_transaction()
+        with pytest.raises(
+            RuntimeError,
+            match="fresh, exclusively owned SQLAlchemy session",
+        ):
+            run_scheduled_salary_processing(db)
+
+
+def test_scheduler_cli_uses_a_fresh_session(scheduler_sessions, monkeypatch):
+    monkeypatch.setattr("app.core.database.SessionLocal", scheduler_sessions)
+    assert salary_scheduler_main() == 0
 
 
 def test_scheduler_processes_verified_receipts_once_and_skips_unverified_rules(scheduler_sessions):
@@ -157,6 +182,13 @@ def test_scheduler_processes_verified_receipts_once_and_skips_unverified_rules(s
             idempotency_key=f"salary-receipt:{invalid_receipt_id}"
         ).count() == 0
         assert db.query(Wallet).filter_by(id=wallet_id, user_id=user_id).one()
+        notifications = db.query(NotificationOutbox).all()
+        assert {item.notification_type for item in notifications} == {
+            "salary_received",
+            "salary_allocation_completed",
+            "wallet_allocation_completed",
+        }
+        assert all(item.status == "sent" for item in notifications)
 
     with scheduler_sessions() as db:
         repeated = run_scheduled_salary_processing(db, receipt_batch_size=1)
@@ -273,3 +305,60 @@ def test_scheduler_recovers_existing_uncertain_transfer_without_resubmitting(
     with scheduler_sessions() as db:
         assert db.get(SalaryReceipt, receipt_id).status == "received"
         assert db.query(BeneficiaryTransfer).one().status == "uncertain"
+
+
+def test_notification_delivery_failure_does_not_count_as_salary_failure(
+    scheduler_sessions,
+    monkeypatch,
+):
+    with scheduler_sessions() as db:
+        user = _new_user(db)
+        receipt = _new_verified_receipt(
+            db, user, "PAY-SCHEDULE-NOTIFICATION-FAILURE"
+        )
+        wallet = Wallet(
+            user_id=user.id,
+            name="Notification test wallet",
+            category="Savings",
+        )
+        db.add(wallet)
+        db.flush()
+        db.add(SplitRule(
+            user_id=user.id,
+            destination_type="wallet",
+            destination_id=wallet.id,
+            allocation_type="fixed",
+            value=5000,
+            priority=1,
+            status="active",
+        ))
+        db.commit()
+        receipt_id = receipt.id
+
+    def smtp_failure(*_args):
+        raise EmailDeliveryUnavailable("private SMTP response")
+
+    monkeypatch.setattr(
+        "app.services.notification_outbox_service.email_service.send_email",
+        smtp_failure,
+    )
+    with scheduler_sessions() as db:
+        result = run_scheduled_salary_processing(db)
+
+    assert result["failed_receipts"] == 0
+    assert result["processed_receipts"] == 1
+    assert result["notifications_retrying"] == 3
+    assert result["notification_dispatch_errors"] == 0
+    with scheduler_sessions() as db:
+        assert db.get(SalaryReceipt, receipt_id).status == "received"
+        assert db.query(LedgerTransaction).filter_by(
+            idempotency_key=f"salary-receipt:{receipt_id}",
+            status="posted",
+        ).count() == 1
+        notifications = db.query(NotificationOutbox).all()
+        assert len(notifications) == 3
+        assert all(item.status == "pending" for item in notifications)
+        assert all(
+            item.last_error_category == "email_delivery_unavailable"
+            for item in notifications
+        )

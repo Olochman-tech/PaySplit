@@ -22,6 +22,7 @@ from app.models.base import Base
 from app.models.beneficiary import Beneficiary
 from app.models.beneficiary_transfer import BeneficiaryTransfer
 from app.models.ledger import LedgerAccount, LedgerEntry, LedgerTransaction
+from app.models.notification_outbox import NotificationOutbox
 from app.models.salary_allocation import SalaryAllocation, SalaryAllocationExecution
 from app.models.salary_receipt import SalaryReceipt
 from app.models.split_rule import SplitRule
@@ -33,6 +34,7 @@ from app.providers.paystack import (
     PaystackTransferUncertain,
 )
 from app.providers import paystack as paystack_provider
+from app.services.email_service import EmailDeliveryUnavailable
 from app.services import allocation_fulfillment as fulfilment
 from app.services.allocation_fulfillment import (
     dispatch_or_reconcile_transfer,
@@ -48,6 +50,7 @@ from app.services.ledger_service import (
     get_or_create_user_account,
     post_ledger_transaction,
 )
+from app.services.notification_outbox_service import deliver_pending_notifications
 
 
 @pytest.fixture
@@ -55,6 +58,10 @@ def fulfillment_db(monkeypatch):
     monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
     monkeypatch.setenv("DATABASE_URL", "sqlite://")
     monkeypatch.setenv("SECRET_KEY", "test-only-secret-key")
+    monkeypatch.setattr(
+        "app.api.paystack_webhook.deliver_pending_notifications",
+        lambda *_args: {},
+    )
     engine = create_engine(
         "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
     )
@@ -146,6 +153,7 @@ def make_case(SessionLocal, destination="beneficiary"):
         db.commit()
         return {
             "user_id": user.id, "other_id": other.id, "receipt_id": receipt.id,
+            "user_email": user.email,
             "execution_id": execution.id, "allocation_id": allocation.id,
             "rule_id": rule.id,
             "wallet_id": wallet.id, "foreign_wallet_id": foreign_wallet.id,
@@ -185,6 +193,36 @@ def test_wallet_allocation_credits_owned_wallet_once(fulfillment_db):
         assert db.scalar(select(func_count()).select_from(LedgerTransaction).where(
             LedgerTransaction.idempotency_key == f"salary-wallet-allocation:{allocation.id}"
         )) == 1
+        notification = db.scalar(select(NotificationOutbox).where(
+            NotificationOutbox.idempotency_key
+            == f"wallet-allocation-completed:{allocation.id}"
+        ))
+        assert notification.notification_type == "wallet_allocation_completed"
+        assert notification.user_id == case["user_id"]
+        assert notification.recipient_email == case["user_email"]
+        assert notification.message == "NGN 100.00 has been credited to your Savings wallet."
+        assert db.query(NotificationOutbox).count() == 1
+
+
+def test_wallet_allocation_rollback_also_rolls_back_notification(fulfillment_db):
+    SessionLocal, _ = fulfillment_db
+    case = make_case(SessionLocal, destination="wallet")
+    with SessionLocal() as db:
+        fulfil_wallet_allocation(
+            db,
+            db.get(SalaryReceipt, case["receipt_id"]),
+            db.get(SalaryAllocationExecution, case["execution_id"]),
+            db.get(SalaryAllocation, case["allocation_id"]),
+            db.get(Wallet, case["wallet_id"]),
+        )
+        db.rollback()
+
+    with SessionLocal() as db:
+        assert db.query(NotificationOutbox).count() == 0
+        assert db.scalar(select(LedgerTransaction).where(
+            LedgerTransaction.idempotency_key
+            == f"salary-wallet-allocation:{case['allocation_id']}"
+        )) is None
 
 
 def func_count():
@@ -372,6 +410,13 @@ def test_duplicate_dispatch_verifies_without_second_initiation(fulfillment_db, m
         assert dispatch_or_reconcile_transfer(db, transfer_id) == "processing"
     assert len(initiations) == 1
     assert len(verifications) == 1
+    with SessionLocal() as db:
+        notifications = db.query(NotificationOutbox).all()
+        assert len(notifications) == 1
+        assert notifications[0].notification_type == "beneficiary_transfer_processing"
+        assert notifications[0].idempotency_key == (
+            f"beneficiary-transfer:{transfer_id}:pending:processing"
+        )
 
 
 def test_provider_rejection_remains_uncertain_until_verified_terminal_failure(fulfillment_db, monkeypatch):
@@ -396,6 +441,29 @@ def test_provider_rejection_remains_uncertain_until_verified_terminal_failure(fu
             LedgerTransaction.idempotency_key == f"salary-beneficiary-reserve:{allocation.id}"
         ))
         assert reserve.status == "posted"
+        notifications = db.query(NotificationOutbox).all()
+        assert {item.notification_type for item in notifications} == {
+            "beneficiary_transfer_processing",
+            "beneficiary_transfer_uncertain",
+        }
+        assert not any(
+            "was confirmed successful" in item.message.lower()
+            for item in notifications
+        )
+        assert not any(
+            item.notification_type == "beneficiary_transfer_failed"
+            for item in notifications
+        )
+
+    monkeypatch.setattr(
+        fulfilment,
+        "verify_transfer",
+        lambda _reference: (_ for _ in ()).throw(PaystackAPIError("unavailable")),
+    )
+    with SessionLocal() as db:
+        assert dispatch_or_reconcile_transfer(db, transfer_id) == "uncertain"
+    with SessionLocal() as db:
+        assert db.query(NotificationOutbox).count() == 2
 
     monkeypatch.setattr(fulfilment, "verify_transfer", lambda ref: {
         "reference": ref, "amount": 10_000, "currency": "NGN", "status": "failed",
@@ -408,6 +476,23 @@ def test_provider_rejection_remains_uncertain_until_verified_terminal_failure(fu
             LedgerTransaction.idempotency_key == f"salary-beneficiary-reserve:{case['allocation_id']}"
         ))
         assert reserve.status == "reversed"
+        notifications = db.query(NotificationOutbox).all()
+        assert {item.notification_type for item in notifications} == {
+            "beneficiary_transfer_processing",
+            "beneficiary_transfer_uncertain",
+            "beneficiary_transfer_failed",
+        }
+        assert next(
+            item for item in notifications
+            if item.notification_type == "beneficiary_transfer_failed"
+        ).idempotency_key == (
+            f"beneficiary-transfer:{transfer_id}:uncertain:failed"
+        )
+        assert not any(
+            item.notification_type == "beneficiary_transfer_failed"
+            for item in notifications
+            if item.idempotency_key.endswith(":pending:processing")
+        )
 
 
 @pytest.mark.parametrize(
@@ -751,6 +836,76 @@ def test_transfer_confirmation_posts_balanced_journal_and_is_idempotent(
         assert sum(row.amount_kobo for row in db.scalars(select(LedgerEntry)).all()
                    if row.entry_type == "debit") == sum(row.amount_kobo for row in db.scalars(select(LedgerEntry)).all()
                                                          if row.entry_type == "credit")
+        notifications = db.query(NotificationOutbox).all()
+        assert {item.notification_type for item in notifications} == {
+            "beneficiary_transfer_processing",
+            (
+                "beneficiary_transfer_succeeded"
+                if expected == "success"
+                else "beneficiary_transfer_failed"
+            ),
+        }
+        assert len(notifications) == 2
+
+
+def test_reversed_transfer_is_not_notified_as_failed(fulfillment_db, monkeypatch):
+    SessionLocal, _ = fulfillment_db
+    case = make_case(SessionLocal)
+    with SessionLocal() as db:
+        transfer = prepare_beneficiary_transfer(
+            db, db.get(SalaryReceipt, case["receipt_id"]),
+            db.get(SalaryAllocationExecution, case["execution_id"]),
+            db.get(SalaryAllocation, case["allocation_id"]),
+            db.get(Beneficiary, case["beneficiary_id"]),
+        )
+        db.commit()
+        transfer_id, reference = transfer.id, transfer.reference
+
+    monkeypatch.setattr(
+        fulfilment,
+        "initiate_transfer",
+        lambda **kwargs: {"reference": kwargs["reference"], "status": "pending"},
+    )
+    with SessionLocal() as db:
+        assert dispatch_or_reconcile_transfer(db, transfer_id) == "processing"
+
+    monkeypatch.setattr(
+        fulfilment,
+        "verify_transfer",
+        lambda _reference: {
+            "reference": reference,
+            "amount": 10_000,
+            "currency": "NGN",
+            "status": "success",
+            "recipient": {"recipient_code": "RCP_test_recipient"},
+            "id": "verified-transfer-id",
+        },
+    )
+    with SessionLocal() as db:
+        assert dispatch_or_reconcile_transfer(db, transfer_id) == "success"
+
+    reversed_data = {
+        "reference": reference,
+        "amount": 10_000,
+        "currency": "NGN",
+        "status": "reversed",
+        "recipient": {"recipient_code": "RCP_test_recipient"},
+        "id": "verified-transfer-id",
+    }
+    with SessionLocal() as db:
+        assert process_transfer_webhook(
+            db, "transfer.reversed", reference, reversed_data
+        ) == "reversed"
+
+    with SessionLocal() as db:
+        assert db.get(BeneficiaryTransfer, transfer_id).status == "reversed"
+        assert {
+            notification.notification_type
+            for notification in db.query(NotificationOutbox).all()
+        } == {
+            "beneficiary_transfer_processing",
+            "beneficiary_transfer_succeeded",
+        }
 
 
 def test_interrupted_processing_recovers_by_verification_only(fulfillment_db, monkeypatch):
@@ -786,6 +941,7 @@ def test_transfer_webhook_signature_verification_and_duplicate_delivery(
     fulfillment_db, monkeypatch
 ):
     SessionLocal, client = fulfillment_db
+    delivery_observations = []
     case = make_case(SessionLocal)
     with SessionLocal() as db:
         transfer = prepare_beneficiary_transfer(
@@ -805,13 +961,43 @@ def test_transfer_webhook_signature_verification_and_duplicate_delivery(
     })
     body = json.dumps({"event": "transfer.success", "data": {"reference": reference}}).encode()
     signature = hmac.new(secret.encode(), body, hashlib.sha512).hexdigest()
+
+    def smtp_failure(*_args):
+        raise EmailDeliveryUnavailable("private SMTP response")
+
+    monkeypatch.setattr(
+        "app.services.notification_outbox_service.email_service.send_email",
+        smtp_failure,
+    )
+    real_delivery = deliver_pending_notifications
+
+    def deliver_after_commit(db):
+        with SessionLocal() as verification_db:
+            committed_transfer = verification_db.scalar(
+                select(BeneficiaryTransfer).where(
+                    BeneficiaryTransfer.reference == reference
+                )
+            )
+            assert committed_transfer.status == "success"
+            assert verification_db.query(NotificationOutbox).count() == 1
+            delivery_observations.append(True)
+        return real_delivery(db)
+
+    monkeypatch.setattr(
+        "app.api.paystack_webhook.deliver_pending_notifications",
+        deliver_after_commit,
+    )
     first = client.post("/api/v1/webhooks/paystack", content=body, headers={"x-paystack-signature": signature})
     second = client.post("/api/v1/webhooks/paystack", content=body, headers={"x-paystack-signature": signature})
     assert first.status_code == 200
     assert second.status_code == 200
     assert second.json()["status"] == "duplicate"
+    assert delivery_observations == [True, True]
     with SessionLocal() as db:
         assert db.get(SalaryAllocation, case["allocation_id"]).fulfillment_status == "success"
         assert db.scalar(select(LedgerTransaction).where(
             LedgerTransaction.idempotency_key == f"salary-beneficiary-settlement:{transfer.id}"
         )).status == "posted"
+        notification = db.query(NotificationOutbox).one()
+        assert notification.status == "pending"
+        assert notification.notification_type == "beneficiary_transfer_succeeded"

@@ -1,3 +1,4 @@
+import logging
 import hashlib
 import hmac
 import json
@@ -26,8 +27,20 @@ from app.services.allocation_fulfillment import (
     dispatch_receipt_transfers,
     process_transfer_webhook,
 )
+from app.services.notification_outbox_service import deliver_pending_notifications
 
 router = APIRouter(tags=["Paystack Webhooks"])
+logger = logging.getLogger(__name__)
+
+
+def _deliver_notifications_safely(db: Session) -> None:
+    try:
+        deliver_pending_notifications(db)
+    except Exception as error:
+        logger.warning(
+            "Paystack notification delivery deferred (%s).",
+            type(error).__name__,
+        )
 
 
 @router.post("/api/v1/webhooks/paystack")
@@ -103,6 +116,7 @@ async def handle_paystack_webhook(
                 )
             )
             if existing is not None:
+                _deliver_notifications_safely(db)
                 return {"status": "duplicate"}
             raise HTTPException(
                 status_code=503,
@@ -114,6 +128,8 @@ async def handle_paystack_webhook(
                 status_code=503,
                 detail="Transfer status could not be recorded. Retry the webhook.",
             ) from error
+        if outcome != "ignored":
+            _deliver_notifications_safely(db)
         return {"status": outcome}
 
     if event_type != "charge.success":
@@ -135,6 +151,7 @@ async def handle_paystack_webhook(
         return {"status": "ignored", "message": "Unknown payment reference."}
     if receipt.status == "received":
         dispatch_receipt_transfers(db, receipt.id)
+        _deliver_notifications_safely(db)
         return {"status": "duplicate"}
 
     # Provider verification happens before the transaction. Its evidence is
@@ -165,6 +182,7 @@ async def handle_paystack_webhook(
         was_verified = record_verified_paystack_payment(db, receipt_id, verified)
         if not was_verified:
             db.rollback()
+            _deliver_notifications_safely(db)
             return {"status": "duplicate"}
     except InvalidVerifiedSalaryPayment as error:
         db.rollback()
@@ -189,6 +207,7 @@ async def handle_paystack_webhook(
         was_processed = process_confirmed_salary(db, receipt_id, verified)
         if not was_processed:
             db.rollback()
+            _deliver_notifications_safely(db)
             return {"status": "duplicate"}
 
         webhook_event = db.scalar(
@@ -224,6 +243,7 @@ async def handle_paystack_webhook(
             )
         )
         if refreshed_receipt is not None:
+            _deliver_notifications_safely(db)
             return {"status": "duplicate"}
         raise HTTPException(
             status_code=503,
@@ -237,4 +257,5 @@ async def handle_paystack_webhook(
         ) from error
 
     dispatch_receipt_transfers(db, receipt_id)
+    _deliver_notifications_safely(db)
     return {"status": "success", "message": "Salary payment verified and recorded."}

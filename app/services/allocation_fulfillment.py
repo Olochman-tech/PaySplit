@@ -11,6 +11,7 @@ from app.models.ledger import LedgerEntry, LedgerTransaction
 from app.models.salary_allocation import SalaryAllocation, SalaryAllocationExecution
 from app.models.salary_receipt import SalaryReceipt
 from app.models.split_rule import SplitRule
+from app.models.user import User
 from app.models.wallet import Wallet
 from app.models.webhook_event import WebhookEvent
 from app.providers.paystack import (
@@ -29,6 +30,7 @@ from app.services.ledger_service import (
     post_ledger_transaction,
     reverse_ledger_transaction,
 )
+from app.services.notification_outbox_service import enqueue_notification
 
 
 TRANSFER_FINAL_STATUSES = {"success", "failed", "reversed"}
@@ -159,6 +161,20 @@ def fulfil_wallet_allocation(
     )
     allocation.fulfillment_status = "success"
     db.flush()
+    user = db.get(User, receipt.user_id)
+    if user is None:
+        raise ValueError("Wallet allocation owner was not found.")
+    amount_whole, amount_fraction = divmod(allocation.allocated_kobo, 100)
+    amount = f"NGN {amount_whole:,}.{amount_fraction:02d}"
+    enqueue_notification(
+        db,
+        user_id=user.id,
+        recipient_email=user.email,
+        notification_type="wallet_allocation_completed",
+        idempotency_key=f"wallet-allocation-completed:{allocation.id}",
+        subject="Wallet allocation complete",
+        message=f"{amount} has been credited to your {wallet.name} wallet.",
+    )
     return True
 
 
@@ -294,7 +310,8 @@ def _mark_transfer_status(
     provider_status: str,
     provider_data: dict,
 ) -> str:
-    """Apply only a provider-confirmed status and its corresponding journal."""
+    """Apply a transfer status and its corresponding journal."""
+    previous_status = transfer.status
     mapped = (
         "failed" if provider_status in TRANSFER_FAILED_STATUSES
         else provider_status if provider_status in TRANSFER_FINAL_STATUSES
@@ -314,6 +331,9 @@ def _mark_transfer_status(
         if provider_data.get("id") is not None:
             transfer.provider_transfer_id = str(provider_data["id"])
         db.flush()
+        _enqueue_transfer_status_notification(
+            db, transfer, previous_status, "uncertain"
+        )
         return mapped
 
     if mapped == "processing":
@@ -324,6 +344,9 @@ def _mark_transfer_status(
         if provider_data.get("id") is not None:
             transfer.provider_transfer_id = str(provider_data["id"])
         db.flush()
+        _enqueue_transfer_status_notification(
+            db, transfer, previous_status, "processing"
+        )
         return mapped
 
     reserve_key = f"salary-beneficiary-reserve:{allocation.id}"
@@ -380,7 +403,65 @@ def _mark_transfer_status(
     if provider_data.get("id") is not None:
         transfer.provider_transfer_id = str(provider_data["id"])
     db.flush()
+    _enqueue_transfer_status_notification(
+        db, transfer, previous_status, mapped
+    )
     return mapped
+
+
+def _enqueue_transfer_status_notification(
+    db: Session,
+    transfer: BeneficiaryTransfer,
+    previous_status: str,
+    new_status: str,
+) -> None:
+    if previous_status == new_status:
+        return
+
+    notification_types = {
+        "success": (
+            "beneficiary_transfer_succeeded",
+            "Beneficiary transfer successful",
+            "Your beneficiary transfer was confirmed successful.",
+        ),
+        "failed": (
+            "beneficiary_transfer_failed",
+            "Beneficiary transfer failed",
+            "Your beneficiary transfer failure was confirmed and the reserved funds were released.",
+        ),
+        "processing": (
+            "beneficiary_transfer_processing",
+            "Beneficiary transfer processing",
+            "Your beneficiary transfer is being processed. It has not yet been confirmed successful.",
+        ),
+        "uncertain": (
+            "beneficiary_transfer_uncertain",
+            "Beneficiary transfer status under review",
+            "We could not confirm your beneficiary transfer status. The transfer is being reconciled; it is not confirmed successful or failed.",
+        ),
+    }
+    notification = notification_types.get(new_status)
+    if notification is None:
+        return
+
+    user = db.get(User, transfer.user_id)
+    if user is None:
+        raise ValueError("Beneficiary transfer owner was not found.")
+    amount_whole, amount_fraction = divmod(transfer.amount_kobo, 100)
+    amount = f"NGN {amount_whole:,}.{amount_fraction:02d}"
+    notification_type, subject, message = notification
+    enqueue_notification(
+        db,
+        user_id=user.id,
+        recipient_email=user.email,
+        notification_type=notification_type,
+        idempotency_key=(
+            f"beneficiary-transfer:{transfer.id}:"
+            f"{previous_status}:{new_status}"
+        ),
+        subject=subject,
+        message=f"{message} Amount: {amount}.",
+    )
 
 
 def _reverse_once(db: Session, transaction: LedgerTransaction, description: str) -> None:
@@ -443,13 +524,21 @@ def dispatch_or_reconcile_transfer(db: Session, transfer_id: uuid.UUID) -> str:
         # Commit the processing state before crossing the network boundary. If the
         # process dies after this point, recovery verifies the same reference and
         # never blindly creates another transfer.
-        transfer.status = "processing"
-        allocation.fulfillment_status = "processing"
         transfer.initiated_at = datetime.now(timezone.utc)
         recipient_code = beneficiary.recipient_code
         reference = transfer.reference
         amount_kobo = transfer.amount_kobo
         transfer_id_for_call = transfer.id
+        _mark_transfer_status(
+            db,
+            transfer,
+            allocation,
+            _execution,
+            receipt,
+            beneficiary,
+            "processing",
+            {},
+        )
         db.commit()
         try:
             result = initiate_transfer(

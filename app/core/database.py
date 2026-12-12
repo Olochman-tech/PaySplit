@@ -58,3 +58,4 @@ from app.models.salary_allocation import SalaryAllocationExecution, SalaryAlloca
 from app.models.salary_recovery_audit import SalaryReceiptRecoveryAudit
 from app.models.beneficiary_transfer import BeneficiaryTransfer
 from app.models.email_action_token import EmailActionToken
+from app.models.notification_outbox import NotificationOutbox
